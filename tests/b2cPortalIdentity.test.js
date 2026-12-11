@@ -22,7 +22,8 @@ const mockStore = { users: [], calls: [], failNextUpdate: null, realTenants: [],
 const mockMatches = (u, q) =>
   Object.entries(q).every(([k, v]) => {
     if (v && typeof v === "object" && "$ne" in v) return u[k] !== v.$ne;
-    if (v && typeof v === "object" && "$in" in v) return v.$in.map(String).includes(String(u[k]));
+    // MongoDB semantics: {$in: [null]} also matches a missing field.
+    if (v && typeof v === "object" && "$in" in v) return v.$in.map(String).includes(String(u[k] ?? null));
     if (v && typeof v === "object" && "$nin" in v) return !v.$nin.map(String).includes(String(u[k]));
     return String(u[k]) === String(v);
   });
@@ -49,14 +50,18 @@ jest.mock("../models/user.model", () => ({
     }
     let r = mockStore.users.find((u) => mockMatches(u, q));
     const set = upd.$set || {};
+    // Phase B / Z7: a sign-in never writes ownership; an upsert takes tenantId from the filter (as MongoDB
+    // seeds an inserted document from the filter's equality fields).
+    if ("tenantId" in set) throw new Error("Z7: a sign-in write must never $set tenantId");
+    const seed = Object.fromEntries(Object.entries(q).filter(([k, v]) => !k.startsWith("$") && (v === null || typeof v !== "object")));
     if (!r && !opts.upsert) return null;
     if (!r) {
-      if (mockStore.users.some((u) => u.userEmail === set.userEmail && String(u.tenantId) === String(set.tenantId))) {
+      if (mockStore.users.some((u) => u.userEmail === set.userEmail && String(u.tenantId) === String(q.tenantId))) {
         const e = new Error("E11000 duplicate key error");
         e.code = 11000;
         throw e;
       }
-      r = { _id: `new-${set.userEmail}`, isActive: true, roles: [], ...(upd.$setOnInsert || {}) };
+      r = { _id: `new-${set.userEmail}`, isActive: true, roles: [], ...seed, ...(upd.$setOnInsert || {}) };
       mockStore.users.push(r);
       mockStore.calls.push("insert");
     }
@@ -190,7 +195,7 @@ describe("allowed logins (unchanged)", () => {
     expect(out.status).toBe(200);
     expect(out.body).toMatchObject({ success: true, accessToken: "signed.jwt.token", refreshToken: "rt", user: { id: "p1", userType: "PORTAL" } });
     expect(mockStore.calls).toEqual([
-      'update:{"_id":"p1","userType":{"$ne":"CRM"},"isActive":{"$ne":false}}:upsert=false',
+      `update:{"_id":"p1","tenantId":"${B2C_TENANT}","userType":{"$ne":"CRM"},"isActive":{"$ne":false},"userMicrosoftId":"oid-1"}:upsert=false`,
       "roleSync:m@x.com:new=false",
       "publishUpdated",
       `jwt:m@x.com:PORTAL:${B2C_TENANT}`,
@@ -203,7 +208,7 @@ describe("allowed logins (unchanged)", () => {
     expect(out.status).toBe(200);
     expect(mockStore.calls).toEqual([
       `defaultRole:${B2C_TENANT}`,
-      `update:{"userEmail":"new@x.com","tenantId":"${B2C_TENANT}"}:upsert=true`,
+      `update:{"userEmail":"new@x.com","tenantId":"${B2C_TENANT}","userMicrosoftId":{"$in":[null,"","oid-new"]}}:upsert=true`,
       "insert",
       "roleSync:new@x.com:new=true",
       "publishCreated",
@@ -213,20 +218,25 @@ describe("allowed logins (unchanged)", () => {
     expect(mockStore.users[0]).toMatchObject({ userType: "PORTAL", tenantId: B2C_TENANT, userMicrosoftId: "oid-new", roles: ["role-default"] });
   });
 
-  test("legacy PORTAL user whose tenantId is not a real Tenant is still migrated into the B2C tenant", async () => {
+  // Phase B / Z7: the legacy re-tenanting at sign-in is removed - no login moves a User. A user whose tenantId
+  // is not a real Tenant stays exactly where it is; the B2C tenant's automatic connection provisions a
+  // separate tenant-local user instead.
+  test("Z7: legacy PORTAL user whose tenantId is not a real Tenant is NOT moved; a separate B2C-tenant user is created", async () => {
     mockStore.users = [user({ id: "p4", email: "old@x.com", tenant: "legacy-directory-id", type: "PORTAL", oid: "oid-old" })];
     const out = await login("old@x.com", "oid-old");
     expect(out.status).toBe(200);
-    expect(byId("p4")).toMatchObject({ tenantId: B2C_TENANT, userType: "PORTAL" });
-    expect(mockStore.users).toHaveLength(1);
-    expect(mockStore.calls).toContain("roleSync:old@x.com:new=false");
+    expect(byId("p4")).toMatchObject({ tenantId: "legacy-directory-id", userType: "PORTAL" });
+    expect(mockStore.users).toHaveLength(2);
+    expect(mockStore.users[1]).toMatchObject({ tenantId: B2C_TENANT, userMicrosoftId: "oid-old", roles: ["role-default"] });
+    expect(mockStore.calls).toContain("roleSync:old@x.com:new=true");
   });
 
-  test("legacy PORTAL user with a 24-hex tenantId that is not an existing Tenant is migrated", async () => {
+  test("Z7: legacy PORTAL user with a 24-hex tenantId that is not an existing Tenant is NOT moved", async () => {
     mockStore.users = [user({ id: "p6", email: "hex@x.com", tenant: "cccccccccccccccccccccccc", type: "PORTAL" })];
     const out = await login("hex@x.com", "oid-6");
     expect(out.status).toBe(200);
-    expect(byId("p6").tenantId).toBe(B2C_TENANT);
+    expect(byId("p6").tenantId).toBe("cccccccccccccccccccccccc");
+    expect(mockStore.users.filter((u) => u.tenantId === B2C_TENANT)).toHaveLength(1);
   });
 });
 
@@ -240,11 +250,10 @@ describe("inactive users are denied before JWT issuance", () => {
     expect(warnLogs.some((l) => l.includes("INACTIVE_USER") && l.includes("p2"))).toBe(true);
   });
 
-  test("inactive legacy PORTAL user -> 403 and is NOT migrated", async () => {
+  test("inactive legacy PORTAL user is never matched or moved (Z7: a separate tenant-local user, it stays inactive)", async () => {
     mockStore.users = [user({ id: "p7", email: "old@x.com", tenant: "legacy-directory-id", type: "PORTAL", active: false })];
-    expectDenied(await login("old@x.com", "oid-7"));
-    noSideEffects();
-    expect(byId("p7").tenantId).toBe("legacy-directory-id");
+    await login("old@x.com", "oid-7");
+    expect(byId("p7")).toMatchObject({ tenantId: "legacy-directory-id", isActive: false, userLastLogin: OLD_LOGIN });
   });
 
   test("user deactivated between lookup and update -> 403, nothing inserted", async () => {
@@ -569,11 +578,12 @@ describe("Phase 2a: portal provisioning and access", () => {
     expect(mockStore.calls.filter((c) => /^(update|insert|roleSync|publish|jwt)/.test(c))).toEqual([]);
   });
 
-  test("P6 legacy (pre-tenant-mapping) portal user being migrated gets the connection's default role", async () => {
+  test("P6 (Z7) legacy (pre-tenant-mapping) portal user is NOT migrated; the new tenant-local user gets the connection's default role", async () => {
     mockStore.users = [user({ id: "l1", email: "leg@x.com", tenant: "legacy-directory-id", type: "PORTAL", oid: "oid-leg", roles: ["stale-role"] })];
     const out = await login("leg@x.com", "oid-leg");
     expect(out.status).toBe(200);
-    expect(byId("l1")).toMatchObject({ tenantId: B2C_TENANT, roles: ["role-default"] });
+    expect(byId("l1")).toMatchObject({ tenantId: "legacy-directory-id", roles: ["stale-role"] });
+    expect(mockStore.users.find((u) => u.tenantId === B2C_TENANT)).toMatchObject({ roles: ["role-default"] });
   });
 
   test("P7 Phase 2b: Automatic connection without a default role -> new identity refused, nothing written, no JWT", async () => {
@@ -607,5 +617,124 @@ describe("Phase 2a: portal provisioning and access", () => {
     const out = await login("e2@x.com", "oid-e2");
     expect(out.status).toBe(200);
     expect(mockStore.calls).not.toEqual(expect.arrayContaining([expect.stringMatching(/^(insert|defaultRole)/)]));
+  });
+});
+
+// Phase 1B Step 4 finding: an email match re-bound an existing portal user to a DIFFERENT B2C
+// identity by overwriting its stored oid. Invariant: an existing non-empty userMicrosoftId is never
+// replaced because the email matches; an unbound record may be linked once.
+describe("Microsoft identity binding (stored oid is never re-bound by email)", () => {
+  const TENANT_B = "cccccccccccccccccccccccc";
+  const expectUntouched = (id, before) => expect(byId(id)).toMatchObject(before);
+  const mismatchLogged = (id) => warnLogs.some((l) => l.includes("MICROSOFT_ID_MISMATCH") && l.includes(id));
+
+  test("exact oid match -> 200, oid unchanged", async () => {
+    mockStore.users = [user({ id: "m1", email: "x@x.com", tenant: B2C_TENANT, type: "PORTAL", oid: "oid-A" })];
+    const out = await login("x@x.com", "oid-A");
+    expect(out.status).toBe(200);
+    expect(byId("m1").userMicrosoftId).toBe("oid-A");
+    expect(mockStore.users).toHaveLength(1);
+  });
+
+  test("email match + same oid -> 200, treated as the same identity (not a re-link)", async () => {
+    mockStore.users = [user({ id: "m2", email: "x@x.com", tenant: B2C_TENANT, type: "PORTAL", oid: "oid-A" })];
+    const out = await login("X@x.com".toLowerCase(), "oid-A");
+    expect(out.status).toBe(200);
+    expect(mismatchLogged("m2")).toBe(false);
+    expect(byId("m2").userMicrosoftId).toBe("oid-A");
+  });
+
+  test.each([
+    ["missing", undefined],
+    ["null", null],
+    ["empty", ""],
+    ["pending-first-login placeholder", "pending-first-login-123"],
+  ])("email match + %s userMicrosoftId -> linked once to the incoming oid; a later different oid is refused", async (_l, stored) => {
+    const u = user({ id: "m3", email: "x@x.com", tenant: B2C_TENANT, type: "PORTAL", oid: stored });
+    if (stored === undefined) delete u.userMicrosoftId;
+    mockStore.users = [u];
+    const first = await login("x@x.com", "oid-A");
+    expect(first.status).toBe(200);
+    expect(byId("m3").userMicrosoftId).toBe("oid-A");
+    expect(mockStore.users).toHaveLength(1);
+
+    mockStore.calls = [];
+    const second = await login("x@x.com", "oid-B");
+    expectDenied(second);
+    noSideEffects();
+    expect(byId("m3").userMicrosoftId).toBe("oid-A");
+    expect(mockStore.users).toHaveLength(1);
+  });
+
+  test("email match + DIFFERENT stored oid -> 403; user record, roles and tenant unchanged; no duplicate", async () => {
+    mockStore.users = [user({ id: "m4", email: "x@x.com", tenant: B2C_TENANT, type: "PORTAL", oid: "oid-A", roles: ["NON-MEMBER-role"] })];
+    const before = mockClone(byId("m4"));
+    const out = await login("x@x.com", "oid-B");
+    expectDenied(out);
+    noSideEffects();
+    expectUntouched("m4", { userMicrosoftId: "oid-A", tenantId: B2C_TENANT, roles: ["NON-MEMBER-role"], userLastLogin: OLD_LOGIN, userType: "PORTAL" });
+    expect(byId("m4")).toEqual(expect.objectContaining(before));
+    expect(mockStore.users).toHaveLength(1);
+    expect(mismatchLogged("m4")).toBe(true);
+    expect(warnLogs.join(" ")).not.toMatch(/oid-A|oid-B|x@x\.com/);
+  });
+
+  test("cross-tenant: same email with a different oid in another TRUSTING tenant -> 403, nothing linked, moved or created", async () => {
+    mockStore.realTenants.push(TENANT_B);
+    mockStore.trustingTenants.push({ _id: TENANT_B, authenticationConnections: [{ connectionType: "Azure B2C", directoryId: "b2c-dir", isActive: true, autoProvisionUsers: false }] });
+    mockStore.users = [user({ id: "m5", email: "x@x.com", tenant: TENANT_B, type: "PORTAL", oid: "oid-A" })];
+    const out = await login("x@x.com", "oid-B");
+    expectDenied(out);
+    noSideEffects();
+    expectUntouched("m5", { userMicrosoftId: "oid-A", tenantId: TENANT_B });
+    expect(mockStore.users).toHaveLength(1);
+  });
+
+  test("cross-tenant: same email in a real tenant that does NOT trust the directory is never linked or moved", async () => {
+    mockStore.users = [user({ id: "m6", email: "x@x.com", tenant: OTHER_TENANT, type: "PORTAL", oid: "oid-A" })];
+    const out = await login("x@x.com", "oid-B");
+    expect(out.status).toBe(200);
+    expectUntouched("m6", { userMicrosoftId: "oid-A", tenantId: OTHER_TENANT, userLastLogin: OLD_LOGIN });
+    const created = mockStore.users.find((u) => u._id !== "m6");
+    expect(created).toMatchObject({ tenantId: B2C_TENANT, userMicrosoftId: "oid-B" });
+  });
+
+  test("legacy (pre-tenant-mapping) user with a different oid: never matched, moved or re-bound (oid unchanged)", async () => {
+    mockStore.users = [user({ id: "m7", email: "x@x.com", tenant: "legacy-directory-id", type: "PORTAL", oid: "oid-A" })];
+    await login("x@x.com", "oid-B");
+    expectUntouched("m7", { userMicrosoftId: "oid-A", tenantId: "legacy-directory-id" });
+  });
+
+  test("ambiguous email match (no oid match, same email in two trusting tenants) fails closed", async () => {
+    mockStore.realTenants.push(TENANT_B);
+    mockStore.trustingTenants.push({ _id: TENANT_B, authenticationConnections: [{ connectionType: "Azure B2C", directoryId: "b2c-dir", isActive: true, autoProvisionUsers: false }] });
+    mockStore.users = [
+      user({ id: "m8a", email: "x@x.com", tenant: B2C_TENANT, type: "PORTAL" }),
+      user({ id: "m8b", email: "x@x.com", tenant: TENANT_B, type: "PORTAL" }),
+    ];
+    expectDenied(await login("x@x.com", "oid-B"));
+    noSideEffects();
+    expect(mockStore.users.map((u) => u.userMicrosoftId)).toEqual([undefined, undefined]);
+  });
+
+  test("oid bound concurrently between lookup and update -> 403, the concurrent binding is not overwritten", async () => {
+    mockStore.users = [user({ id: "m9", email: "x@x.com", tenant: B2C_TENANT, type: "PORTAL", oid: null })];
+    mockStore.failNextUpdate = () => { byId("m9").userMicrosoftId = "oid-A"; };
+    const out = await login("x@x.com", "oid-B");
+    expectDenied(out);
+    expect(byId("m9").userMicrosoftId).toBe("oid-A");
+    expect(mockStore.users).toHaveLength(1);
+    expect(mockStore.calls.filter((c) => /^(insert|roleSync|publish|jwt)/.test(c))).toEqual([]);
+  });
+
+  test("same-email user with a different oid created concurrently (E11000 path) -> 403, oid not overwritten", async () => {
+    mockStore.failNextUpdate = () => {
+      mockStore.users.push(user({ id: "m10", email: "x@x.com", tenant: B2C_TENANT, type: "PORTAL", oid: "oid-A" }));
+    };
+    const out = await login("x@x.com", "oid-B");
+    expectDenied(out);
+    expect(byId("m10").userMicrosoftId).toBe("oid-A");
+    expect(mockStore.users).toHaveLength(1);
+    expect(mockStore.calls.filter((c) => /^(save|roleSync|publish|jwt)/.test(c))).toEqual([]);
   });
 });

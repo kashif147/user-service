@@ -2,8 +2,19 @@ const AzureADHandler = require("../handlers/azure.ad.handler");
 const jwtHelper = require("../helpers/jwt");
 const { AppError } = require("../errors/AppError");
 const { takeLoginTransaction } = require("../helpers/pkceStateStore");
+const { loginOrganisationDisplay } = require("../helpers/loginOrganisationDisplay");
 const { EntraConfigError } = require("../helpers/entraConfig");
 const { microsoftErrorFields, isMicrosoftTokenError } = require("../helpers/microsoftErrorLog");
+const { resolvePlatformClaim } = require("../services/platformClaimService");
+
+/** The only user fields the CRM sign-in callback returns (see handleAzureADCallback). */
+const CRM_CALLBACK_USER_FIELDS = ["userEmail", "userFirstName", "userLastName", "userFullName", "userType"];
+function crmCallbackUser(user) {
+  return {
+    id: user._id,
+    ...Object.fromEntries(CRM_CALLBACK_USER_FIELDS.map((k) => [k, user[k] ?? null])),
+  };
+}
 
 // Handle GET request from Azure redirect
 module.exports.handleAzureADRedirect = async (req, res, next) => {
@@ -29,6 +40,8 @@ module.exports.handleAzureADRedirect = async (req, res, next) => {
     return next(AppError.internalServerError("Azure AD redirect failed"));
   }
 };
+
+module.exports.CRM_CALLBACK_USER_FIELDS = CRM_CALLBACK_USER_FIELDS;
 
 module.exports.handleAzureADCallback = async (req, res, next) => {
   try {
@@ -61,52 +74,32 @@ module.exports.handleAzureADCallback = async (req, res, next) => {
     }
 
     console.log("Processing Azure AD authentication...");
-    const { user } = await AzureADHandler.handleAzureADAuth(
+    const { user, verifiedIdentity, loginHint } = await AzureADHandler.handleAzureADAuth(
       code,
       codeVerifier,
       expectedNonce,
       transaction.loginContext
     );
 
-    const issuedAtReadable = user.userIssuedAt
-      ? new Date(user.userIssuedAt * 1000).toISOString()
-      : null;
-    const authTimeReadable = user.userAuthTime
-      ? new Date(user.userAuthTime * 1000).toISOString()
-      : null;
-    const tokenVersionReadable = user.userTokenVersion || "Azure AD v2";
+    // Phase B / Z1: the platform claim, only for an active PlatformPrincipal bound to the verified
+    // Entra identity (never from the request). Tenant claims are unaffected; off = no lookup.
+    const { claim: platformClaim } = await resolvePlatformClaim({ verifiedIdentity, user });
 
     // Use the new JWT helper that includes roles and permissions
-    const tokenData = await jwtHelper.generateToken(user);
+    const tokenData = platformClaim
+      ? await jwtHelper.generateToken(user, { platformClaim })
+      : await jwtHelper.generateToken(user);
 
-    const userResponse = {
-      id: user._id,
-      userEmail: user.userEmail,
-      userFirstName: user.userFirstName,
-      userLastName: user.userLastName,
-      userFullName: user.userFullName,
-      userMobilePhone: user.userMobilePhone,
-      userMemberNumber: user.userMemberNumber,
-      userMicrosoftId: user.userMicrosoftId,
-      userAuthProvider: user.userAuthProvider,
-      userSubject: user.userSubject,
-      userAudience: user.userAudience,
-      userIssuer: user.userIssuer,
-      userIssuedAt: issuedAtReadable,
-      userAuthTime: authTimeReadable,
-      userTokenVersion: tokenVersionReadable,
-      userPolicy: user.userPolicy,
-      userLastLogin: user.userLastLogin,
-      userType: user.userType,
-      tokens: {
-        id_token: user.tokens.id_token,
-        refresh_token: user.tokens.refresh_token,
-        id_token_expires_in: user.tokens.id_token_expires_in,
-        refresh_token_expires_in: user.tokens.refresh_token_expires_in,
-      },
-    };
+    // Minimal, display-only user data. The CRM operates on the ProjectShell JWT alone: no Microsoft
+    // token (ID / access / refresh) and no Microsoft identity metadata (oid, sub, audience, issuer,
+    // token times / version, policy) is returned to the browser.
+    const userResponse = crmCallbackUser(user);
 
     console.log(`Azure AD authentication successful: user ${user._id}, tenant ${user.tenantId}`);
+
+    // Display-only { code, name } of the session's own organisation, for the CRM's remembered
+    // sign-in screen (omitted when it cannot be determined safely; sign-in is unaffected).
+    const organisation = await loginOrganisationDisplay(user, transaction.loginContext);
 
     // Returned as the signed JWT itself. It used to be AES-encrypted with a key derived from
     // JWT_SECRET, which forced the CRM to ship JWT_SECRET (REACT_APP_JWT_SECRET) in its public
@@ -118,6 +111,12 @@ module.exports.handleAzureADCallback = async (req, res, next) => {
       message: "Azure AD authentication successful",
       user: userResponse,
       accessToken: tokenData.token,
+      ...(organisation ? { organisation } : {}),
+      // Opaque Microsoft `login_hint`. The CRM appends it as `logout_hint` to the Entra logout
+      // URL in the browser (never sent back to ProjectShell), so sign-out ends this account's
+      // Microsoft session without showing the account picker.
+      // Not a credential. Omitted when the app registration doesn't emit the claim.
+      ...(loginHint ? { logoutHint: loginHint } : {}),
     });
   } catch (error) {
     // Deliberate refusals from the handler (e.g. identity not provisioned in any tenant that

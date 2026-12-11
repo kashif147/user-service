@@ -2,6 +2,12 @@ const mongoose = require("mongoose");
 const Tenant = require("../models/tenant.model");
 const Role = require("../models/role.model");
 const User = require("../models/user.model");
+const Permission = require("../models/permission.model");
+const {
+  TENANT_ADMIN_ROLE_CODE,
+  TENANT_ADMIN_ROLE_PERMISSIONS,
+  missingRolePermissions,
+} = require("../constants/tenantAdminPermission");
 const {
   normalizeOrganisationProfile,
   mergeOrganisationProfile,
@@ -19,8 +25,12 @@ const {
   assertConnectionWritable,
   pickConnectionFields,
   prepareConnectionsForWrite,
+  assertConnectionIdentity,
   eligibleDefaultRoles,
 } = require("../helpers/connectionDefaultRole");
+
+const plainConnections = (tenant) =>
+  (tenant.authenticationConnections || []).map((c) => (typeof c.toObject === "function" ? c.toObject() : c));
 
 // An organisation is identified only by its internal Tenant._id (code and domain have their own
 // lookups). A Microsoft directory id identifies an authentication connection, never an
@@ -158,6 +168,7 @@ module.exports.createTenant = async (tenantData, createdBy) => {
           "Create the organisation first, then enable automatic provisioning with a default role"
         );
       }
+      assertConnectionIdentity(payload.authenticationConnections, []);
       for (const c of payload.authenticationConnections) {
         await assertConnectionWritable(null, c);
       }
@@ -183,6 +194,8 @@ module.exports.createTenant = async (tenantData, createdBy) => {
 
     // Initialize default roles for the new tenant
     await initializeTenantRoles(tenant._id.toString());
+    // tenant:admin must not depend on the copied template being current.
+    await ensureTenantAdminOnNewTenant(tenant._id.toString());
 
     return tenant;
   } catch (error) {
@@ -368,19 +381,11 @@ module.exports.addAuthenticationConnection = async (
       throw new Error("Tenant not found");
     }
 
-    // Check if connection with same directory ID already exists
-    const existingConnection = tenant.authenticationConnections.find(
-      (conn) => conn.directoryId === connectionData.directoryId && conn.isActive
-    );
-
-    if (existingConnection) {
-      throw new Error(
-        "Authentication connection with this Directory ID already exists"
-      );
-    }
-
-    // Add new connection (writable fields only, provisioning rules checked)
+    // Add new connection (writable fields only; identity rules on the resulting list, then the
+    // provisioning rules)
     const fields = pickConnectionFields(connectionData);
+    const storedList = plainConnections(tenant);
+    assertConnectionIdentity([...storedList, fields], storedList);
     await assertConnectionWritable(String(tenant._id), fields);
     tenant.authenticationConnections.push({
       ...fields,
@@ -415,30 +420,17 @@ module.exports.updateAuthenticationConnection = async (
       throw new Error("Authentication connection not found");
     }
 
-    // Check if updating directory ID would create a duplicate
-    if (
-      updateData.directoryId &&
-      updateData.directoryId !== connection.directoryId
-    ) {
-      const existingConnection = tenant.authenticationConnections.find(
-        (conn) =>
-          conn.directoryId === updateData.directoryId &&
-          conn._id.toString() !== connectionId &&
-          conn.isActive
-      );
-
-      if (existingConnection) {
-        throw new Error(
-          "Authentication connection with this Directory ID already exists"
-        );
-      }
-    }
-
-    // Update connection: writable fields only; the merged result must satisfy the provisioning rules
+    // Update connection: writable fields only (stored-only fields stay on the subdocument); the
+    // resulting list must satisfy the identity rules and the merged connection the provisioning rules
     const fields = pickConnectionFields(updateData);
     const stored = typeof connection.toObject === "function" ? connection.toObject() : connection;
+    const storedList = plainConnections(tenant);
+    assertConnectionIdentity(
+      storedList.map((c) => (String(c._id) === String(stored._id) ? { ...c, ...fields } : c)),
+      storedList
+    );
     const merged = { ...pickConnectionFields(stored), ...fields };
-    await assertConnectionWritable(String(tenant._id), merged);
+    await assertConnectionWritable(String(tenant._id), merged, { connectionId: stored._id, stored });
     Object.assign(connection, fields);
     connection.updatedAt = new Date();
     tenant.updatedBy = updatedBy;
@@ -570,6 +562,39 @@ module.exports.updateRegionalSettings = async (
   }
 };
 
+/**
+ * New-tenant provisioning: that tenant's ASU role (if provisioning produced one) holds TENANT_READ +
+ * TENANT_ADMIN (constants/tenantAdminPermission.js). Role permissions only - never a user, never a
+ * new role, never another tenant's role. No ASU -> a safe log line (the separate "no template
+ * roles" gap), tenant creation continues. A failure here is logged, not fatal: the tenant already
+ * exists and scripts/ensure-tenant-admin.js converges it.
+ */
+const ensureTenantAdminOnNewTenant = async (tenantId) => {
+  try {
+    const asu = await Role.findOne({ tenantId, code: TENANT_ADMIN_ROLE_CODE, isActive: { $ne: false } })
+      .select("_id permissions")
+      .lean();
+    if (!asu) {
+      console.warn("Tenant provisioning: no ASU role for the new tenant; tenant:admin not assigned", { tenantId });
+      return { status: "NO_ASU_ROLE" };
+    }
+    const perms = await Permission.find({ code: { $in: TENANT_ADMIN_ROLE_PERMISSIONS } }).select("_id code").lean();
+    const idsByCode = Object.fromEntries(perms.map((p) => [p.code, String(p._id)]));
+    const missing = missingRolePermissions(asu.permissions, idsByCode);
+    if (missing.length === 0) return { status: "ALREADY_PRESENT" };
+    await Role.updateOne(
+      { _id: asu._id, tenantId },
+      { $addToSet: { permissions: { $each: missing } }, $set: { updatedBy: "tenant-provisioning", updatedAt: new Date() } }
+    );
+    console.log("Tenant provisioning: ASU role given tenant permissions", { tenantId, added: missing });
+    return { status: "ADDED", added: missing };
+  } catch (error) {
+    console.error("Tenant provisioning: could not ensure tenant:admin on ASU", { tenantId, error: error.message });
+    return { status: "ERROR" };
+  }
+};
+module.exports.ensureTenantAdminOnNewTenant = ensureTenantAdminOnNewTenant;
+
 // Helper function to initialize roles for a new tenant
 const initializeTenantRoles = async (tenantId) => {
   try {
@@ -585,8 +610,10 @@ const initializeTenantRoles = async (tenantId) => {
     // If no roles exist, copy roles from the main tenant
     const mainTenant = await Tenant.findOne({ code: "MAIN" });
     if (mainTenant) {
+      // Phase B / Z9: the legacy tenant SU is retired and never cloned - ASU is the highest tenant role.
       const mainTenantRoles = await Role.find({
         tenantId: mainTenant._id.toString(),
+        code: { $ne: "SU" },
       });
 
       if (mainTenantRoles.length > 0) {

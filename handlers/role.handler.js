@@ -3,6 +3,14 @@ const User = require("../models/user.model");
 const Tenant = require("../models/tenant.model");
 const Permission = require("../models/permission.model");
 const mongoose = require("mongoose");
+const { RolePrivilegeError } = require("../errors/RolePrivilegeError");
+const { RoleClassError, assertRoleClassAssignment } = require("../helpers/roleClass");
+const {
+  canonicalPermission,
+  isPlatformNamespace,
+  isLegacyReservedPermission,
+  isMalformedWildcard,
+} = require("../constants/permissionClassification");
 
 module.exports.initializeRoles = async (tenantId) => {
   try {
@@ -157,100 +165,129 @@ module.exports.getRoleById = async (roleId, tenantId) => {
 // ---------------------------------------------------------------------------
 // Phase 1C-2B (M1): role privilege boundary.
 //
-// SU is identified purely by role code ("SU"), ASU by "ASU"; a "*" permission satisfies every PDP
-// permission check; and role levels are merged platform-wide by code (roleHierarchyService). So a
-// non-SU actor editing role definitions could otherwise mint platform-admin access. Rules for
-// non-SU actors (actor roles come from the trusted, authenticated req.ctx — never the body):
+// Phase B / Z9: the legacy tenant SU is retired; ASU (by role code) is the tenant administrator of its
+// own tenant. A "*" permission satisfies every tenant PDP permission check, so a non-ASU actor editing
+// role definitions could otherwise mint tenant-admin access. Rules for non-ASU actors (actor roles come
+// from the trusted, authenticated req.ctx — never the body; every lookup is in the actor's tenant):
 //   - cannot create/rename a role to a reserved code (SU, ASU)
 //   - cannot modify an existing SU/ASU role or any role whose persisted isSystemRole is true
 //   - cannot create a role with isSystemRole: true
 //   - cannot set level >= ASU's level (platform-admin tier) or category SYSTEM
 //   - cannot ADD reserved permissions: "*", platform-catalogue / tenant-creation / admin-resource
-//     permissions, or any ":super_admin" action (permissions already on the role are untouched)
-// SU actors are exempt. tenantId/_id/Mongo operators stay non-editable for everyone.
+//     permissions, any ":super_admin" action, or (Phase A / A14, until the tenant cutover) the
+//     shared-metadata writes lookup:write / lookupType:write (permissions already on the role are
+//     untouched)
+// ASU actors (own tenant) are exempt from the rules above EXCEPT the ones below, which bind everyone.
+// tenantId/_id/Mongo operators stay non-editable for everyone.
+//
+// Phase B / Z9, EVERY actor (ASU included): no role may be created with, or renamed to, a reserved code
+// (no new SU - it is retired - and no second ASU), and no reserved permission may be added ("*",
+// platform-catalogue / tenant-creation / admin-resource permissions, ":super_admin", the A14 shared-
+// metadata writes): those are stronger than tenant administration.
+// Phase B / Z3: two rules apply to EVERY actor (constants/permissionClassification.js):
+//   - no platform-namespace permission ("platform" resource: today's catalogue or any future code) may be
+//     on a tenant role at all - checked over the whole proposed permission set, ObjectId entries resolved;
+//   - no malformed wildcard ("*:*", "*:read", "pay*:read") may be added.
+// models/role.model.js enforces the platform rule again on every write path below the handlers.
 // ---------------------------------------------------------------------------
 const RESERVED_ROLE_CODES = ["SU", "ASU"];
 const PLATFORM_ADMIN_MIN_LEVEL = 95; // ASU level in roleHierarchyService's fallback hierarchy
 const RESERVED_CATEGORIES = ["SYSTEM"];
 const OBJECT_ID_RE = /^[0-9a-fA-F]{24}$/;
 
-const isReservedPermission = (canonical) => {
-  if (!canonical) return false;
-  if (canonical === "*") return true;
-  const [resource, action] = canonical.split(":");
-  if (action === "super_admin") return true;
-  if (resource === "admin") return true; // platform admin resource (e.g. global cache control)
-  if (resource === "permission" && action !== "read") return true; // global permission catalogue
-  if (resource === "tenant" && action === "create") return true; // new tenants
-  return false;
-};
+// Reserved for everyone (Phase B / Z9: the legacy list SU alone could grant; Z3: every platform-namespace code).
+const isReservedPermission = (canonical) => isPlatformNamespace(canonical) || isLegacyReservedPermission(canonical);
 
-const toCanonicalPermission = (perm) => {
-  if (!perm || typeof perm !== "string") return null;
-  const p = perm.trim();
-  if (p === "*") return "*";
-  if (p.includes(":")) return p.toLowerCase();
-  return p.toLowerCase().replace(/_/g, ":"); // CODE_FORMAT -> resource:action (as helpers/jwt.js)
-};
+const toCanonicalPermission = canonicalPermission;
 
-class RolePrivilegeError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "RolePrivilegeError";
-    this.status = 403;
-    this.code = "ROLE_PRIVILEGE_VIOLATION";
-  }
-}
-
-const isSuperUserActor = (actor) =>
+// Phase B / Z9: the tenant administrator (ASU) of the actor's own tenant (handlers only ever load roles
+// with the actor's trusted tenantId, so this never reaches another tenant).
+const isTenantAdminActor = (actor) =>
   Array.isArray(actor?.roles) &&
-  actor.roles.some((r) => (typeof r === "string" ? r : r?.code) === "SU");
+  actor.roles.some((r) => String(typeof r === "string" ? r : r?.code).trim().toUpperCase() === "ASU");
+
+// Canonical form of permission entries (ObjectId entries resolved against the catalogue).
+const resolveCanonicalPermissions = async (entries) => {
+  const list = (Array.isArray(entries) ? entries : []).map((e) => String(e).trim());
+  const ids = list.filter((e) => OBJECT_ID_RE.test(e));
+  const byId = new Map();
+  if (ids.length) {
+    const docs = await Permission.find({ _id: { $in: ids } }).select("code resource action");
+    for (const d of docs) {
+      byId.set(
+        String(d._id),
+        d.resource && d.action ? `${d.resource}:${d.action}`.toLowerCase() : toCanonicalPermission(d.code)
+      );
+    }
+  }
+  return list.map((e) => (OBJECT_ID_RE.test(e) ? byId.get(e) || `unresolved:${e}` : toCanonicalPermission(e)));
+};
 
 // Canonical form of permission entries the role does not already have (ObjectId entries resolved).
 const canonicalAddedPermissions = async (proposed, existing = []) => {
-  const resolve = async (entries) => {
-    const list = (Array.isArray(entries) ? entries : []).map((e) => String(e).trim());
-    const ids = list.filter((e) => OBJECT_ID_RE.test(e));
-    const byId = new Map();
-    if (ids.length) {
-      const docs = await Permission.find({ _id: { $in: ids } }).select("code resource action");
-      for (const d of docs) {
-        byId.set(
-          String(d._id),
-          d.resource && d.action ? `${d.resource}:${d.action}`.toLowerCase() : toCanonicalPermission(d.code)
-        );
-      }
-    }
-    return list.map((e) => (OBJECT_ID_RE.test(e) ? byId.get(e) || `unresolved:${e}` : toCanonicalPermission(e)));
-  };
-  const have = new Set(await resolve(existing));
-  return (await resolve(proposed)).filter((p) => !have.has(p));
+  const have = new Set(await resolveCanonicalPermissions(existing));
+  return (await resolveCanonicalPermissions(proposed)).filter((p) => !have.has(p));
 };
 
 /**
- * Throws RolePrivilegeError when a non-SU actor's role change would cross the privilege boundary.
+ * Phase B / Z3: throws RolePrivilegeError when a tenant role's permission set would hold a platform-namespace
+ * code (any actor, ASU included; raw entries and resolved ObjectId entries). Also used by the tenant-scoped
+ * permission API before its catalogue lookup, so the answer is the same 403 there.
+ */
+const assertTenantGrantablePermissions = async (entries) => {
+  const raw = (Array.isArray(entries) ? entries : []).map((e) => String(e));
+  const resolved = await resolveCanonicalPermissions(raw);
+  const platform = [...new Set([...raw, ...resolved].filter(isPlatformNamespace).map((p) => canonicalPermission(p)))];
+  if (platform.length) {
+    throw new RolePrivilegeError(`Platform permissions cannot be granted to a tenant role: ${platform.join(", ")}`);
+  }
+};
+
+/**
+ * Throws RolePrivilegeError when a role change would cross the privilege boundary: the platform-namespace
+ * and malformed-wildcard rules for every actor, then the reserved rules for non-ASU actors.
  * persisted: the current role document (null on create). proposed: the fields being written.
  */
 const assertRoleChangeAllowed = async (actor, persisted, proposed) => {
   if (!actor || !Array.isArray(actor.roles)) {
     throw new RolePrivilegeError("Actor context required for role changes");
   }
-  if (isSuperUserActor(actor)) return;
-
-  const code = (v) => (v == null ? "" : String(v).trim().toUpperCase());
-  if (persisted) {
-    if (RESERVED_ROLE_CODES.includes(code(persisted.code))) {
-      throw new RolePrivilegeError(`Only SU may modify the ${code(persisted.code)} role`);
-    }
-    if (persisted.isSystemRole === true) {
-      throw new RolePrivilegeError("Only SU may modify a system role");
+  if (proposed.permissions !== undefined) {
+    // A single string would be cast by Mongoose to a one-element array: check it as one.
+    const list = Array.isArray(proposed.permissions) ? proposed.permissions : proposed.permissions == null ? [] : [proposed.permissions];
+    proposed = { ...proposed, permissions: list };
+    await assertTenantGrantablePermissions(list);
+    const existing = new Set((persisted?.permissions || []).map((e) => String(e).trim()));
+    const malformed = list.map((e) => String(e).trim()).filter((e) => !existing.has(e) && isMalformedWildcard(e));
+    if (malformed.length) {
+      throw new RolePrivilegeError(`Malformed wildcard permission: ${malformed.join(", ")}`);
     }
   }
-  if (proposed.code !== undefined && RESERVED_ROLE_CODES.includes(code(proposed.code))) {
+  const code = (v) => (v == null ? "" : String(v).trim().toUpperCase());
+  // Phase B / Z9, every actor: no new SU / second ASU (a reserved code may only stay on the role that has it).
+  if (proposed.code !== undefined && RESERVED_ROLE_CODES.includes(code(proposed.code)) && code(proposed.code) !== code(persisted?.code)) {
     throw new RolePrivilegeError(`Role code ${code(proposed.code)} is reserved`);
   }
+  // Phase B / Z9, every actor: reserved permissions are stronger than tenant administration.
+  if (proposed.permissions !== undefined) {
+    const added = await canonicalAddedPermissions(proposed.permissions, persisted?.permissions || []);
+    const reserved = added.filter(isReservedPermission);
+    if (reserved.length) {
+      throw new RolePrivilegeError(`Reserved permissions cannot be granted to a tenant role: ${reserved.join(", ")}`);
+    }
+  }
+  if (isTenantAdminActor(actor)) return;
+
+  if (persisted) {
+    if (RESERVED_ROLE_CODES.includes(code(persisted.code))) {
+      throw new RolePrivilegeError(`Only the tenant administrator (ASU) may modify the ${code(persisted.code)} role`);
+    }
+    if (persisted.isSystemRole === true) {
+      throw new RolePrivilegeError("Only the tenant administrator (ASU) may modify a system role");
+    }
+  }
   if (proposed.isSystemRole === true) {
-    throw new RolePrivilegeError("Only SU may create a system role");
+    throw new RolePrivilegeError("Only the tenant administrator (ASU) may create a system role");
   }
   if (proposed.level !== undefined && Number(proposed.level) >= PLATFORM_ADMIN_MIN_LEVEL) {
     throw new RolePrivilegeError(`Role level ${proposed.level} is reserved for platform roles`);
@@ -258,18 +295,11 @@ const assertRoleChangeAllowed = async (actor, persisted, proposed) => {
   if (proposed.category !== undefined && RESERVED_CATEGORIES.includes(code(proposed.category))) {
     throw new RolePrivilegeError(`Role category ${code(proposed.category)} is reserved`);
   }
-  if (proposed.permissions !== undefined) {
-    const added = await canonicalAddedPermissions(proposed.permissions, persisted?.permissions || []);
-    const reserved = added.filter(isReservedPermission);
-    if (reserved.length) {
-      throw new RolePrivilegeError(`Only SU may grant platform permissions: ${reserved.join(", ")}`);
-    }
-  }
 };
 
-// Phase 1C-2B: role ASSIGNMENT boundary — same reserved codes / system flag / SU detection as the
-// role-definition rules above. A role is protected when its PERSISTED document has code SU/ASU
-// (case/whitespace-insensitive) or isSystemRole: true. Non-SU actors may not assign protected
+// Phase 1C-2B: role ASSIGNMENT boundary — same reserved codes / system flag / tenant-admin detection as
+// the role-definition rules above. A role is protected when its PERSISTED document has code SU/ASU
+// (case/whitespace-insensitive) or isSystemRole: true. Non-ASU actors may not assign protected
 // roles to anyone (including themselves). Callers pass role documents loaded with the trusted
 // tenantId; nothing from the request body (ids or codes) is trusted. The error message is generic.
 const isProtectedRole = (role) =>
@@ -281,14 +311,18 @@ const assertRoleAssignmentAllowed = (actor, roleDocs) => {
   if (!actor || !Array.isArray(actor.roles)) {
     throw new RolePrivilegeError("Actor context required for role assignment");
   }
-  if (isSuperUserActor(actor)) return;
+  // Phase B / Z9: the retired SU role is never assigned again, by anyone.
+  if ((roleDocs || []).some((r) => String(r?.code == null ? "" : r.code).trim().toUpperCase() === "SU")) {
+    throw new RolePrivilegeError("The SU role is retired and cannot be assigned");
+  }
+  if (isTenantAdminActor(actor)) return;
   if ((roleDocs || []).some(isProtectedRole)) {
-    throw new RolePrivilegeError("Only SU may assign platform or system roles");
+    throw new RolePrivilegeError("Only the tenant administrator (ASU) may assign system roles");
   }
 };
 
-// Phase 1C-2C: role REMOVAL boundary — same protected-role model (isProtectedRole / isSuperUserActor
-// / RolePrivilegeError). Non-SU actors may not remove a role whose persisted, tenant-scoped document
+// Phase 1C-2C: role REMOVAL boundary — same protected-role model (isProtectedRole / isTenantAdminActor
+// / RolePrivilegeError). Non-ASU actors may not remove a role whose persisted, tenant-scoped document
 // is protected. Role docs are loaded with {_id: {$in}, tenantId} only (never _id alone, no isActive
 // filter so an inactive protected role is still protected).
 //  - requested removals (remove-role / remove-roles-batch): every requested id must resolve in the
@@ -308,14 +342,14 @@ const assertRequestedRoleRemovalAllowed = async (actor, tenantId, requestedIds) 
   if (!actor || !Array.isArray(actor.roles)) {
     throw new RolePrivilegeError("Actor context required for role removal");
   }
-  if (isSuperUserActor(actor)) return;
+  if (isTenantAdminActor(actor)) return;
   const ids = [...new Set((requestedIds || []).map(String))];
   const docs = await loadTenantRoles(ids, tenantId);
   const found = new Set(docs.map((d) => String(d._id)));
   const missing = ids.filter((id) => !found.has(id));
   if (missing.length) throw new Error(`Roles not found: ${missing.join(", ")}`);
   if (docs.some(isProtectedRole)) {
-    throw new RolePrivilegeError("Only SU may remove platform or system roles");
+    throw new RolePrivilegeError("Only the tenant administrator (ASU) may remove system roles");
   }
 };
 
@@ -323,22 +357,27 @@ const assertImplicitRoleRemovalAllowed = async (actor, tenantId, removedIds) => 
   if (!actor || !Array.isArray(actor.roles)) {
     throw new RolePrivilegeError("Actor context required for role removal");
   }
-  if (isSuperUserActor(actor)) return;
+  if (isTenantAdminActor(actor)) return;
   const ids = [...new Set((removedIds || []).map(String))].filter((id) => mongoose.Types.ObjectId.isValid(id));
   const docs = ids.length ? await Role.find({ _id: { $in: ids }, tenantId }) : [];
   const unverifiable = docs.length !== ids.length || (removedIds || []).some((id) => !mongoose.Types.ObjectId.isValid(String(id)));
   if (unverifiable || docs.some(isProtectedRole)) {
-    throw new RolePrivilegeError("Only SU may remove platform or system roles");
+    throw new RolePrivilegeError("Only the tenant administrator (ASU) may remove system roles");
   }
 };
 
 module.exports.RolePrivilegeError = RolePrivilegeError;
+module.exports.RoleClassError = RoleClassError;
 module.exports.assertRoleChangeAllowed = assertRoleChangeAllowed;
 module.exports.assertRoleAssignmentAllowed = assertRoleAssignmentAllowed;
 module.exports.assertRequestedRoleRemovalAllowed = assertRequestedRoleRemovalAllowed;
 module.exports.assertImplicitRoleRemovalAllowed = assertImplicitRoleRemovalAllowed;
 module.exports.isProtectedRole = isProtectedRole;
 module.exports.isReservedPermission = isReservedPermission;
+module.exports.assertTenantGrantablePermissions = assertTenantGrantablePermissions;
+
+// P5: every successful role / role-permission write invalidates that tenant's role-derived caches (best effort).
+const invalidateRoleCaches = (tenantId) => require("../services/tenantRoleCache").invalidateTenantRoleCaches(tenantId);
 
 module.exports.createRole = async (roleData, tenantId, createdBy, actor) => {
   try {
@@ -349,6 +388,7 @@ module.exports.createRole = async (roleData, tenantId, createdBy, actor) => {
       createdBy,
     });
     await role.save();
+    await invalidateRoleCaches(tenantId);
     return role;
   } catch (error) {
     if (error instanceof RolePrivilegeError) throw error;
@@ -392,9 +432,11 @@ module.exports.updateRole = async (roleId, updateData, tenantId, updatedBy, acto
     if (!role) {
       throw new Error("Role not found");
     }
+    await invalidateRoleCaches(tenantId);
     return role;
   } catch (error) {
     if (error instanceof RolePrivilegeError) throw error;
+    if (error && error.code === Role.ROLE_CODE_IMMUTABLE) throw error;
     throw new Error(`Error updating role: ${error.message}`);
   }
 };
@@ -417,6 +459,7 @@ module.exports.deleteRole = async (roleId, tenantId) => {
     }
 
     await Role.findOneAndUpdate({ _id: roleId, tenantId }, { isActive: false });
+    await invalidateRoleCaches(tenantId);
     return { message: "Role deleted successfully" };
   } catch (error) {
     throw new Error(`Error deleting role: ${error.message}`);
@@ -462,12 +505,26 @@ module.exports.updateRolePermissions = async (
     if (!role) {
       throw new Error("Role not found");
     }
+    await invalidateRoleCaches(tenantId);
     return role;
   } catch (error) {
     if (error instanceof RolePrivilegeError) throw error;
     throw new Error(`Error updating role permissions: ${error.message}`);
   }
 };
+
+/**
+ * The user documents returned by the role mutations below end up in API responses (an
+ * administrator's browser): a plain copy without the user's stored OAuth tokens or password.
+ */
+function safeUserResponse(user) {
+  if (!user) return user;
+  const out = typeof user.toObject === "function" ? user.toObject() : { ...user };
+  delete out.tokens;
+  delete out.password;
+  return out;
+}
+module.exports.safeUserResponse = safeUserResponse;
 
 module.exports.assignRolesToUser = async (userId, roleIds, tenantId, actor) => {
   try {
@@ -524,6 +581,15 @@ module.exports.assignRolesToUser = async (userId, roleIds, tenantId, actor) => {
       throw new Error("User already has all the specified roles");
     }
 
+    // P7: every NEWLY assigned role must fit the user's type (ROLE_CLASS_MODE). Checked before the
+    // user is touched, so an incompatible role in a batch refuses the whole request.
+    assertRoleClassAssignment({
+      user,
+      roles: roles.filter((r) => newRoleIds.includes(String(r._id))),
+      tenantId,
+      path: "assign-roles",
+    });
+
     // Add new roles to user (convert strings to ObjectIds)
     const objectIdRoleIds = [];
     for (const id of newRoleIds) {
@@ -543,14 +609,14 @@ module.exports.assignRolesToUser = async (userId, roleIds, tenantId, actor) => {
     );
 
     return {
-      user: updatedUser,
+      user: safeUserResponse(updatedUser),
       assignedRoles: newRoleIds.length,
       alreadyAssignedRoles: alreadyAssignedRoleIds.length,
       assignedRoleIds: newRoleIds,
       alreadyAssignedRoleIds: alreadyAssignedRoleIds,
     };
   } catch (error) {
-    if (error instanceof RolePrivilegeError) throw error;
+    if (error instanceof RolePrivilegeError || error instanceof RoleClassError) throw error;
     throw new Error(`Error assigning roles to user: ${error.message}`);
   }
 };
@@ -584,7 +650,7 @@ module.exports.syncRolesForUser = async (userId, roleIds, tenantId, actor) => {
       throw new Error("User not found");
     }
 
-    // Phase 1C-2C: roles the user holds that the new set drops are removals — a non-SU actor may not
+    // Phase 1C-2C: roles the user holds that the new set drops are removals — a non-ASU actor may not
     // drop a protected (or unverifiable) role. Protected roles that stay assigned do not block.
     const desired = new Set(ids.map(String));
     const implicitlyRemoved = (user.roles || []).map(String).filter((r) => !desired.has(r));
@@ -596,7 +662,7 @@ module.exports.syncRolesForUser = async (userId, roleIds, tenantId, actor) => {
       const updatedUser = await User.findOne({ _id: userId, tenantId }).populate(
         "roles"
       );
-      return { user: updatedUser };
+      return { user: safeUserResponse(updatedUser) };
     }
 
     const roles = await Role.find({
@@ -614,7 +680,10 @@ module.exports.syncRolesForUser = async (userId, roleIds, tenantId, actor) => {
     // Phase 1C-2C: only NEWLY added roles are assignments; protected roles the user already holds and
     // keeps are not re-assigned, so they do not block the sync.
     const heldRoleIds = new Set((user.roles || []).map(String));
-    assertRoleAssignmentAllowed(actor, roles.filter((r) => !heldRoleIds.has(String(r._id))));
+    const addedRoles = roles.filter((r) => !heldRoleIds.has(String(r._id)));
+    assertRoleAssignmentAllowed(actor, addedRoles);
+    // P7: newly added roles must fit the user's type; refused before the user is touched.
+    assertRoleClassAssignment({ user, roles: addedRoles, tenantId, path: "sync-roles" });
 
     user.roles = ids.map((id) => new mongoose.Types.ObjectId(id));
     await user.save();
@@ -622,9 +691,9 @@ module.exports.syncRolesForUser = async (userId, roleIds, tenantId, actor) => {
     const updatedUser = await User.findOne({ _id: userId, tenantId }).populate(
       "roles"
     );
-    return { user: updatedUser };
+    return { user: safeUserResponse(updatedUser) };
   } catch (error) {
-    if (error instanceof RolePrivilegeError) throw error;
+    if (error instanceof RolePrivilegeError || error instanceof RoleClassError) throw error;
     throw new Error(`Error syncing roles for user: ${error.message}`);
   }
 };
@@ -667,7 +736,7 @@ module.exports.removeRolesFromUser = async (userId, roleIds, tenantId, actor) =>
     );
 
     return {
-      user: updatedUser,
+      user: safeUserResponse(updatedUser),
       removedRoles: rolesToRemove.length,
       notAssignedRoles: notAssignedRoleIds.length,
       removedRoleIds: rolesToRemove,
@@ -691,7 +760,7 @@ module.exports.removeRoleFromUser = async (userId, roleId, tenantId, actor) => {
     user.roles = user.roles.filter((role) => role.toString() !== roleId);
     await user.save();
 
-    return await User.findOne({ _id: userId, tenantId }).populate("roles");
+    return safeUserResponse(await User.findOne({ _id: userId, tenantId }).populate("roles"));
   } catch (error) {
     if (error instanceof RolePrivilegeError) throw error;
     throw new Error(`Error removing role from user: ${error.message}`);
@@ -707,63 +776,82 @@ module.exports.getUserPermissions = async (userId, tenantId) => {
       throw new Error("User not found");
     }
 
-    const permissions = new Set();
-
-    // Check if user has Super User role
-    const hasSuperUserRole = user.roles.some((role) => role.code === "SU");
-    if (hasSuperUserRole) {
-      return ["*"]; // Full access
-    }
-
-    // Collect permissions from all roles
-    for (const role of user.roles) {
-      // Handle both ObjectId and string permissions
-      const objectIdPermissions = role.permissions.filter(
-        (p) => typeof p === "string" && p.match(/^[0-9a-fA-F]{24}$/)
-      );
-      const stringPermissions = role.permissions.filter(
-        (p) => typeof p === "string" && !p.match(/^[0-9a-fA-F]{24}$/)
-      );
-
-      // Resolve every permission (whether stored as an ObjectId or a CODE string
-      // like "ISSUES_COMPLAINTS_READ") against the Permission collection and emit
-      // the canonical `${resource}:${action}` form using its actual resource/action
-      // fields. A regex like s/_/:/g on the CODE string can't recover the correct
-      // resource/action boundary for multi-word resources or actions (e.g.
-      // "ISSUES_COMPLAINTS_READ" -> resource "issues-complaints", action "read", vs
-      // "USER_MANAGE_ROLES" -> resource "user", action "manage_roles" - the same
-      // regex can't produce both correctly), so downstream consumers (policy
-      // checks in every service, jwt.js's token permissions) must receive the
-      // resolved form, not a heuristic guess.
-      const permissionDocs = [];
-      if (objectIdPermissions.length > 0) {
-        permissionDocs.push(
-          ...(await Permission.find({ _id: { $in: objectIdPermissions } }))
-        );
-      }
-      if (stringPermissions.length > 0) {
-        permissionDocs.push(
-          ...(await Permission.find({ code: { $in: stringPermissions } }))
-        );
-      }
-      permissionDocs.forEach((perm) => {
-        permissions.add(`${perm.resource}:${perm.action}`.toLowerCase());
-      });
-
-      // A string permission that doesn't match any known Permission code is
-      // assumed to already be a literal `resource:action` string (legacy data
-      // predating the CODE convention) - pass it through unchanged.
-      const resolvedCodes = new Set(permissionDocs.map((p) => p.code));
-      stringPermissions
-        .filter((p) => !resolvedCodes.has(p))
-        .forEach((perm) => permissions.add(perm.toLowerCase()));
-    }
-
-    return Array.from(permissions);
+    return await permissionsForRoles(user.roles);
   } catch (error) {
     throw new Error(`Error fetching user permissions: ${error.message}`);
   }
 };
+
+/**
+ * Effective permissions of a set of populated roles (the body of getUserPermissions). P7 token
+ * issuance under ROLE_CLASS_MODE=enforce calls it with only the roles compatible with the user's
+ * type, so "*" and every permission come only from roles the user may hold.
+ */
+async function permissionsForRoles(roleDocs) {
+  const roles = Array.isArray(roleDocs) ? roleDocs : [];
+  const permissions = new Set();
+
+  // Phase B / Z9: ASU = full administrator of its OWN tenant -> the tenant wildcard "*" (computed, never
+  // stored on the role; the PDP never lets "*" cover the platform namespace). The retired SU role grants
+  // nothing (a user still holding it is migrated by scripts/migrate-su-to-asu.js).
+  const isTenantAdmin = roles.some((role) => String(role.code || "").trim().toUpperCase() === "ASU");
+  if (isTenantAdmin) {
+    return ["*"]; // Full own-tenant access (tenant scope only)
+  }
+
+  // Collect permissions from all roles
+  for (const role of roles) {
+    // Handle both ObjectId and string permissions
+    const objectIdPermissions = role.permissions.filter(
+      (p) => typeof p === "string" && p.match(/^[0-9a-fA-F]{24}$/)
+    );
+    const stringPermissions = role.permissions.filter(
+      (p) => typeof p === "string" && !p.match(/^[0-9a-fA-F]{24}$/)
+    );
+
+    // Resolve every permission (whether stored as an ObjectId or a CODE string
+    // like "ISSUES_COMPLAINTS_READ") against the Permission collection and emit
+    // the canonical `${resource}:${action}` form using its actual resource/action
+    // fields. A regex like s/_/:/g on the CODE string can't recover the correct
+    // resource/action boundary for multi-word resources or actions (e.g.
+    // "ISSUES_COMPLAINTS_READ" -> resource "issues-complaints", action "read", vs
+    // "USER_MANAGE_ROLES" -> resource "user", action "manage_roles" - the same
+    // regex can't produce both correctly), so downstream consumers (policy
+    // checks in every service, jwt.js's token permissions) must receive the
+    // resolved form, not a heuristic guess.
+    const permissionDocs = [];
+    if (objectIdPermissions.length > 0) {
+      permissionDocs.push(
+        ...(await Permission.find({ _id: { $in: objectIdPermissions } }))
+      );
+    }
+    if (stringPermissions.length > 0) {
+      permissionDocs.push(
+        ...(await Permission.find({ code: { $in: stringPermissions } }))
+      );
+    }
+    // P5: only ACTIVE catalogue permissions are issued (isActive !== false; the model defaults it to
+    // true). The lookups above deliberately do NOT filter on isActive, so an inactive entry is still
+    // recognised as "resolved by the catalogue" and is dropped here - it must never fall through to
+    // the unresolved-literal branch below and be issued as a lower-cased literal.
+    permissionDocs.forEach((perm) => {
+      if (perm.isActive === false) return;
+      permissions.add(`${perm.resource}:${perm.action}`.toLowerCase());
+    });
+
+    // A string permission that doesn't match any known Permission code (active
+    // or inactive) is assumed to already be a literal `resource:action` string
+    // (legacy data predating the CODE convention) - pass it through unchanged.
+    // (Behaviour for non-catalogue literals is intentionally unchanged here.)
+    const resolvedCodes = new Set(permissionDocs.map((p) => p.code));
+    stringPermissions
+      .filter((p) => !resolvedCodes.has(p))
+      .forEach((perm) => permissions.add(perm.toLowerCase()));
+  }
+
+  return Array.from(permissions);
+}
+module.exports.permissionsForRoles = permissionsForRoles;
 
 module.exports.getUserRoles = async (userId, tenantId) => {
   try {
@@ -787,6 +875,40 @@ module.exports.getUsersByRole = async (roleId, tenantId) => {
   } catch (error) {
     throw new Error(`Error fetching users by role: ${error.message}`);
   }
+};
+
+/**
+ * Display names for a set of user ids, for hydrating id-only references (e.g. issue-service's
+ * createdBy / owner.userId / resolvedByUserId) into names. Tenant-scoped: an id from another
+ * tenant simply doesn't resolve. Returns only { _id, fullName }, never email/roles/tokens.
+ * Invalid ids are skipped rather than rejected - callers pass whatever ids they hold.
+ */
+const USER_LOOKUP_MAX_IDS = 500;
+
+module.exports.USER_LOOKUP_MAX_IDS = USER_LOOKUP_MAX_IDS;
+
+module.exports.getUserDisplayNamesByIds = async (userIds, tenantId) => {
+  const ids = [
+    ...new Set(
+      (Array.isArray(userIds) ? userIds : [])
+        .map((id) => (id == null ? "" : String(id).trim()))
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(id) && /^[a-f0-9]{24}$/i.test(id)),
+    ),
+  ];
+  if (!tenantId || ids.length === 0) return [];
+
+  // Minimum data: id + display name only (no email, roles, permissions, tenant or identity ids).
+  const users = await User.find({ _id: { $in: ids }, tenantId })
+    .select("_id userFirstName userLastName userFullName")
+    .lean();
+
+  return users.map((user) => {
+    const composed = [user.userFirstName, user.userLastName].filter(Boolean).join(" ").trim();
+    return {
+      _id: String(user._id),
+      fullName: (user.userFullName && String(user.userFullName).trim()) || composed || null,
+    };
+  });
 };
 
 module.exports.getUsersByRoleIds = async (roleIds, tenantId) => {

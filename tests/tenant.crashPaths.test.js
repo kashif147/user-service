@@ -78,7 +78,7 @@ jest.mock("@membership/policy-middleware", () => ({
   tenantContextMiddleware: () => (req, res, next) => next(),
 }));
 jest.mock("../services/roleHierarchyService", () => ({
-  isSuperUser: (r) => !!r && r.includes("SU"), isAssistantSuperUser: () => false, isSystemAdmin: () => false,
+  isTenantAdmin: (r) => !!r && r.includes("ASU"), isAssistantSuperUser: () => false, isSystemAdmin: () => false,
   getHighestRoleLevel: () => 1, hasMinimumRole: () => false,
 }));
 jest.mock("../helpers/policyAdapter.js", () => ({ defaultPolicyAdapter: { middleware: () => (req, res, next) => next() } }));
@@ -90,7 +90,9 @@ jest.mock("../middlewares/auth", () => {
     authenticate: (req, res, next) => {
       const t = req.headers["x-test-tenant"];
       if (t || req.headers["x-test-roles"]) {
-        req.ctx = { tenantId: t, userId: "c00000000000000000000009", roles: JSON.parse(req.headers["x-test-roles"] || "[]") };
+        // PDP P3: the tenant field groups / auth-config reads are decided on literal token claims; the tenant
+        // administrator actors of this suite carry the computed "*" their real token has.
+        req.ctx = { tenantId: t, userId: "c00000000000000000000009", roles: JSON.parse(req.headers["x-test-roles"] || "[]"), permissions: JSON.parse(req.headers["x-test-perms"] || '["*"]') };
       }
       next();
     },
@@ -106,6 +108,10 @@ beforeAll(async () => {
   const app = express();
   app.use(express.json());
   app.use(require("../middlewares/response.mw"));
+  // P5 / D6: PUT /tenants/:id/status is platform-only (tenant actors are refused by middlewares/tenantLifecycleGuard.js,
+  // covered by tests/tenantLifecycle.p5.test.js). The controller itself is still served to platform principals, so its
+  // behaviour is exercised here through a direct mount.
+  app.put("/direct/tenants/:id/status", require("../controllers/tenant.controller").updateTenantStatus);
   app.use("/api", require("../routes/tenant.routes"));
   app.use((req, res) => res.status(404).json({ notFound: true }));
   // eslint-disable-next-line no-unused-vars
@@ -169,26 +175,34 @@ describe("GET /api/tenants/:id/stats", () => {
 });
 
 describe("PUT /api/tenants/:id/status", () => {
-  test("success unchanged", async () => {
-    const r = await call("PUT", `/api/tenants/${A}/status`, { body: { status: "SUSPENDED" } });
+  test("tenant actors (MO / ASU / legacy SU) are refused on their own tenant - platform-only (P5 / D6), nothing written", async () => {
+    for (const roles of [["MO"], ["ASU"], ["SU"]]) {
+      const r = await call("PUT", `/api/tenants/${A}/status`, { body: { status: "SUSPENDED" }, roles });
+      expect([r.status, r.body.error.code]).toEqual([403, "TENANT_LIFECYCLE_PLATFORM_ONLY"]);
+    }
+    expect(mockState.mutations).toEqual([]);
+  });
+  test("controller: success unchanged", async () => {
+    const r = await call("PUT", `/direct/tenants/${A}/status`, { body: { status: "SUSPENDED" } });
     expect(r.status).toBe(200);
     expect(r.body.status).toBe("success");
     expect(mockState.mutations).toEqual([`update:${A}:SUSPENDED`]);
   });
   test("invalid status -> 400, nothing written", async () => {
-    const r = await call("PUT", `/api/tenants/${A}/status`, { body: { status: "BOGUS" } });
+    const r = await call("PUT", `/direct/tenants/${A}/status`, { body: { status: "BOGUS" } });
     expect(r.status).toBe(400);
     expect(errMsg(r)).toBe("Invalid status");
     expect(mockState.mutations).toEqual([]);
   });
   test("tenant not found (SU) -> 404", async () => {
-    const r = await call("PUT", `/api/tenants/${C}/status`, { body: { status: "ACTIVE" }, roles: ["SU"] });
+    // Phase A / A16 SU closure: the caller's OWN (non-existent) tenant - SU no longer reaches another tenant.
+    const r = await call("PUT", `/direct/tenants/${C}/status`, { body: { status: "ACTIVE" }, roles: ["SU"], tenant: C });
     expect(r.status).toBe(404);
     expect(errMsg(r)).toBe("Tenant not found");
   });
   test("unexpected failure -> generic 500", async () => {
     mockState.fail = "update";
-    expect500(await call("PUT", `/api/tenants/${A}/status`, { body: { status: "ACTIVE" } }), "Failed to update tenant status");
+    expect500(await call("PUT", `/direct/tenants/${A}/status`, { body: { status: "ACTIVE" } }), "Failed to update tenant status");
     expect(mockState.mutations).toEqual([]);
   });
 });
@@ -201,13 +215,15 @@ describe("authentication connections", () => {
     expect(mockState.mutations).toEqual([`save:${A}`]);
   });
   test("add: duplicate Directory ID -> 400, nothing saved", async () => {
-    const r = await call("POST", P(A), { body: { directoryId: "dir-1" } });
+    // Same provider + same directory as a stored active connection (identity = provider + directory).
+    const r = await call("POST", P(A), { body: { connectionType: "AZURE_B2C", directoryId: "dir-1" } });
     expect(r.status).toBe(400);
     expect(errMsg(r)).toBe("Authentication connection with this Directory ID already exists");
     expect(mockState.mutations).toEqual([]);
   });
   test("add: tenant not found (SU) -> 404; unexpected failure -> 500", async () => {
-    const nf = await call("POST", P(C), { body: { directoryId: "x" }, roles: ["SU"] });
+    // Phase A / A16 SU closure: the caller's OWN (non-existent) tenant - SU no longer reaches another tenant.
+    const nf = await call("POST", P(C), { body: { directoryId: "x" }, roles: ["SU"], tenant: C });
     expect(nf.status).toBe(404);
     mockState.fail = "save";
     expect500(await call("POST", P(A), { body: { directoryId: "new-dir" } }), "Failed to add authentication connection");
@@ -224,7 +240,7 @@ describe("authentication connections", () => {
     expect(errMsg(nc)).toBe("Authentication connection not found");
     const dup = await call("PUT", P(A, CONN), { body: { directoryId: "dir-2" } });
     expect(dup.status).toBe(400);
-    const nt = await call("PUT", P(C, CONN), { body: {}, roles: ["SU"] });
+    const nt = await call("PUT", P(C, CONN), { body: {}, roles: ["SU"], tenant: C });
     expect(nt.status).toBe(404);
     expect(errMsg(nt)).toBe("Tenant not found");
     expect(mockState.mutations).toEqual([]);
@@ -248,7 +264,8 @@ describe("authentication connections", () => {
     const ok = await call("GET", P(A));
     expect(ok.status).toBe(200);
     expect(ok.body.data.map((c) => c.directoryId)).toEqual(["dir-1", "dir-2"]);
-    const nf = await call("GET", P(C), { roles: ["SU"] });
+    // Phase A / A16 SU closure: the caller's OWN (non-existent) tenant - SU no longer reaches another tenant.
+    const nf = await call("GET", P(C), { roles: ["SU"], tenant: C });
     expect(nf.status).toBe(404);
     mockState.fail = "find";
     expect500(await call("GET", P(A)), "Failed to retrieve authentication connections");
@@ -258,9 +275,11 @@ describe("authentication connections", () => {
 describe("a Microsoft directory id is not an organisation id", () => {
   // Tenant A's connections carry directoryId "dir-1"; previously /tenants/dir-1 loaded tenant A.
   // SU is used so the path guard is not what stops it.
-  test("GET /tenants/:id/auth-connections with a directory id -> 404, nothing loaded", async () => {
+  test("GET /tenants/:id/auth-connections with a directory id -> refused, nothing loaded", async () => {
     const r = await call("GET", `/api/tenants/dir-1/auth-connections`, { roles: ["SU"] });
-    expect(r.status).toBe(404);
+    // Phase A / A16 SU closure: a path id that is not the caller's tenant is refused by the path guard
+    // (403) before anything is loaded - also for SU (previously 404 from the handler).
+    expect(r.status).toBe(403);
     expect(mockState.mutations).toEqual([]);
   });
 
@@ -291,10 +310,12 @@ describe("tenant guards unchanged", () => {
     expect(mockState.mutations).toEqual([]);
   });
   test("tenant spoof via body/query/header cannot redirect the write", async () => {
+    // P5 / D6: a tenant actor cannot change ANY tenant's status now; the spoof gains nothing either.
     const r = await call("PUT", `/api/tenants/${A}/status?tenantId=${B}`, { body: { status: "INACTIVE", tenantId: B }, headers: { "x-tenant-id": B } });
-    expect(r.status).toBe(200);
-    expect(mockState.mutations).toEqual([`update:${A}:INACTIVE`]);
+    expect([r.status, r.body.error.code]).toEqual([403, "TENANT_LIFECYCLE_PLATFORM_ONLY"]);
+    expect(mockState.mutations).toEqual([]);
     expect(mockState.tenants[B].status).toBe("ACTIVE");
+    expect(mockState.tenants[A].status).toBe("ACTIVE");
   });
 });
 

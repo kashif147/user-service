@@ -14,12 +14,16 @@ const express = require("express");
 
 const mockCalls = [];
 
+// Phase B / Z5: POST /tenants is platform-authorized (real guard + evaluator; principal lookups stubbed).
+process.env.PLATFORM_AUTH_MODE = "shadow";
+const { useTestSecret, bearer, platClaim, installPrincipal } = require("./helpers/platformActor");
+jest.mock("../rabbitMQ", () => ({ publishDomainEvent: async () => true }));
 jest.mock("@membership/policy-middleware", () => ({
   gatewaySecurity: { validateGatewayRequest: () => ({ valid: true }) },
   tenantContextMiddleware: () => (req, res, next) => next(),
 }));
 jest.mock("../services/roleHierarchyService", () => ({
-  isSuperUser: () => false,
+  isTenantAdmin: () => false,
   isAssistantSuperUser: () => false,
   isSystemAdmin: () => false,
   getHighestRoleLevel: () => 1,
@@ -32,7 +36,8 @@ jest.mock("../middlewares/auth", () => {
     authenticate: (req, res, next) => {
       mockCalls.push("authenticate");
       const t = req.headers["x-test-tenant"];
-      if (t) req.ctx = { tenantId: t, userId: "u1", roles: JSON.parse(req.headers["x-test-roles"] || "[]") };
+      // PDP P3: literal token claims decide tenant field groups / auth-config reads; the actors here carry "*".
+      if (t) req.ctx = { tenantId: t, userId: "6a00000000000000000000c1", roles: JSON.parse(req.headers["x-test-roles"] || "[]"), permissions: ["*"] };
       next();
     },
     tenantContextWarn: (req, res, next) => (mockCalls.push("tenantContextWarn"), next()),
@@ -41,6 +46,11 @@ jest.mock("../middlewares/auth", () => {
       return (req, res, next) => (mockCalls.push(`pathGuard:${param}`), mw(req, res, next));
     },
   };
+});
+// PDP P3: the auth-config reads use the local tenant.auth:read guard instead of the PDP; recorded like a policy step.
+jest.mock("../helpers/tenantViewAccess", () => {
+  const actual = jest.requireActual("../helpers/tenantViewAccess");
+  return { ...actual, requireTenantAuthRead: (req, res, next) => (mockCalls.push("policy:tenant.auth:read"), actual.requireTenantAuthRead(req, res, next)) };
 });
 jest.mock("../helpers/policyAdapter", () => ({
   defaultPolicyAdapter: {
@@ -110,10 +120,11 @@ beforeEach(() => {
 });
 afterEach(() => warnSpy.mockRestore());
 
-function call(method, url, { tenant = A, roles = ["ASU"], body } = {}) {
+function call(method, url, { tenant = A, roles = ["ASU"], body, withBearer = false, plat } = {}) {
   return new Promise((resolve, reject) => {
     const data = body ? JSON.stringify(body) : undefined;
     const headers = { "content-type": "application/json", "x-test-tenant": tenant, "x-test-roles": JSON.stringify(roles) };
+    if (withBearer) headers.authorization = bearer({ userId: "6a00000000000000000000c1", tenantId: tenant || A, roles, plat });
     if (!tenant) delete headers["x-test-tenant"];
     if (data) headers["content-length"] = Buffer.byteLength(data);
     const req = http.request(`${base}${url}`, { method, headers }, (res) => {
@@ -165,11 +176,13 @@ describe("B1 /tenants/:tenantId/* (offices, public holidays, departments, contac
     expect(hasController()).toBe(false);
   });
 
-  test.each(B1)("%s %s %s — SU may manage another tenant", async (_d, m, suffix, policy) => {
-    const res = await call(m, `/api/tenants/${B}${suffix}`, { roles: ["SU"] });
-    expect(res.status).toBe(299);
-    expect(mockCalls).toContain(policy);
-    expect(hasController()).toBe(true);
+  // Phase A / A16 SU closure (temporary until Phase B): the legacy per-tenant SU is tenant-scoped.
+  test.each(B1)("%s %s %s — SU may NOT manage another tenant: 403 before policy/controller", async (_d, m, suffix) => {
+    const res = await call(m, `/api/tenants/${B}${suffix}`, { roles: ["SU"], body: m === "GET" ? undefined : { tenantId: B } });
+    expect(res.status).toBe(403);
+    expect(res.body.error.tenantScopeViolation).toBe(true);
+    expect(hasPolicy()).toBe(false);
+    expect(hasController()).toBe(false);
   });
 
   test("own-tenant /tenant/* routes (no tenant in path) are unchanged — no path guard", async () => {
@@ -205,10 +218,16 @@ const B2 = [
   ["PATCH", "/regional-settings", "policy:tenant:update", null],
   ["POST", "/branding/assets", "policy:tenant:update", null],
   ["POST", "/auth-connections", "policy:tenant:admin", "addAuthenticationConnection"],
-  ["GET", "/auth-connections", "policy:tenant:read", "getAuthenticationConnections"],
+  ["GET", "/auth-connections", "policy:tenant.auth:read", "getAuthenticationConnections"], // PDP P3
   ["PUT", "/auth-connections/c1", "policy:tenant:admin", "updateAuthenticationConnection"],
   ["DELETE", "/auth-connections/c1", "policy:tenant:admin", "removeAuthenticationConnection"],
 ];
+
+// P5 / D6: tenant lifecycle is platform-only - tenant actors are refused on their OWN tenant too (after the path
+// guard, before policy / controller). PUT /tenants/:id refuses only a CHANGE of isActive / status.
+const LIFECYCLE = new Set(["DELETE ", "PUT /status"]);
+const isLifecycle = (m, suffix) => LIFECYCLE.has(`${m} ${suffix}`);
+const ownBody = (suffix) => (suffix === "/status" ? { status: "ACTIVE" } : { connectionType: "x" });
 
 describe("B2 /tenants/:id*", () => {
   test.each(B2)("%s /tenants/:id%s — cross tenant (ASU): 403 before policy/controller/handler", async (m, suffix) => {
@@ -220,8 +239,8 @@ describe("B2 /tenants/:id*", () => {
     expect(mockTenantHandlerCalls).toHaveLength(0);
   });
 
-  test.each(B2.filter((r) => r[3]))("%s /tenants/:id%s — same tenant reaches policy then handler with the path id", async (m, suffix, policy, handler) => {
-    const res = await call(m, `/api/tenants/${A}${suffix}`, { body: m === "GET" ? undefined : { status: "active", connectionType: "x" } });
+  test.each(B2.filter((r) => r[3] && !isLifecycle(r[0], r[1])))("%s /tenants/:id%s — same tenant reaches policy then handler with the path id", async (m, suffix, policy, handler) => {
+    const res = await call(m, `/api/tenants/${A}${suffix}`, { body: m === "GET" ? undefined : ownBody(suffix) });
     expect(mockCalls).toEqual(["authenticate", "tenantContextWarn", "pathGuard:id", policy]);
     const h = mockTenantHandlerCalls.find((c) => c.name === handler);
     expect(h).toBeDefined();
@@ -229,10 +248,21 @@ describe("B2 /tenants/:id*", () => {
     expect(res.status).not.toBe(403);
   });
 
-  test.each(B2)("%s /tenants/:id%s — SU passes the guard for another tenant", async (m, suffix, policy) => {
-    await call(m, `/api/tenants/${B}${suffix}`, { roles: ["SU"], body: m === "GET" ? undefined : { status: "active" } });
+  test.each(B2.filter((r) => isLifecycle(r[0], r[1])))("%s /tenants/:id%s — same tenant (ASU): lifecycle is platform-only -> 403 after the path guard, before policy/controller/handler", async (m, suffix) => {
+    const res = await call(m, `/api/tenants/${A}${suffix}`, { body: m === "GET" ? undefined : ownBody(suffix) });
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe("TENANT_LIFECYCLE_PLATFORM_ONLY");
+    expect(mockCalls).toEqual(["authenticate", "tenantContextWarn", "pathGuard:id"]);
+    expect(hasController()).toBe(false);
+    expect(mockTenantHandlerCalls).toHaveLength(0);
+  });
+
+  test.each(B2)("%s /tenants/:id%s — SU is refused for another tenant (A16 SU closure)", async (m, suffix) => {
+    const res = await call(m, `/api/tenants/${B}${suffix}`, { roles: ["SU"], body: m === "GET" ? undefined : { status: "active" } });
+    expect(res.status).toBe(403);
     expect(mockCalls).toContain("pathGuard:id");
-    expect(mockCalls).toContain(policy);
+    expect(hasPolicy()).toBe(false);
+    expect(mockTenantHandlerCalls).toHaveLength(0);
   });
 
   test("unauthenticated (no trusted tenant) /tenants/:id fails closed", async () => {
@@ -251,11 +281,11 @@ describe("B2 GET /tenants listing", () => {
     expect(c.args[0]).toEqual({ status: "active", plan: undefined, ownTenantId: A });
   });
 
-  test("SU: platform-wide listing (no ownTenantId restriction)", async () => {
+  test("SU: own tenant only (no platform-wide listing until Phase B; A16 SU closure)", async () => {
     const res = await call("GET", "/api/tenants", { roles: ["SU"] });
     expect(res.status).toBe(200);
     const c = mockTenantHandlerCalls.find((x) => x.name === "getAllTenants");
-    expect(c.args[0]).toEqual({ status: undefined, plan: undefined });
+    expect(c.args[0]).toEqual({ status: undefined, plan: undefined, ownTenantId: A });
   });
 
   test("/tenants/code/:code and /tenants/domain/:domain are not path-guarded (param is not a tenant id)", async () => {
@@ -284,11 +314,12 @@ describe("B2 GET /tenants/code/:code and /tenants/domain/:domain — ownership f
     expect(res.body).not.toHaveProperty("data");
   });
 
-  test.each(lookups)("%s: SU retrieves another tenant (unscoped selector)", async (seg, _own, other, fn) => {
+  test.each(lookups)("%s: SU cannot retrieve another tenant (owner-scoped selector; A16 SU closure)", async (seg, own, other, fn) => {
     const res = await call("GET", `/api/tenants/${seg}/${other}`, { roles: ["SU"] });
-    expect(res.status).toBe(200);
-    expect(res.body.data._id).toBe(B);
-    expect(mockTenantHandlerCalls.find((x) => x.name === fn).args[1]).toEqual({});
+    expect(res.status).toBe(404);
+    expect(res.body).not.toHaveProperty("data");
+    expect(mockTenantHandlerCalls.find((x) => x.name === fn).args[1]).toEqual({ ownTenantId: A });
+    expect((await call("GET", `/api/tenants/${seg}/${own}`, { roles: ["SU"] })).status).toBe(200);
   });
 
   test.each(lookups)("%s: trusted tenant drives ownership (Tenant B caller sees only B)", async (seg, own, other) => {
@@ -297,19 +328,89 @@ describe("B2 GET /tenants/code/:code and /tenants/domain/:domain — ownership f
   });
 });
 
-describe("POST /tenants is SU-only (trusted roles)", () => {
-  test("SU can create: guard -> policy -> handler", async () => {
-    const res = await call("POST", "/api/tenants", { roles: ["SU"], body: { name: "New", code: "NEW" } });
+// ---------------------------------------------------------------------------
+// Phase A / A16 SU closure matrix (temporary until Phase B adds an explicit platform-SU model):
+// an SU of MULTIAUTH and an SU of DEVTENANTB (each holding "*") reach their own tenant only.
+// ---------------------------------------------------------------------------
+describe("A16 SU closure: per-tenant SU is tenant-scoped on every /tenants/:id(*) route", () => {
+  const MULTIAUTH = "68cbf7806080b4621d469d34";
+  const DEVTENANTB = "6acd6119b28a863c61361ae0";
+  const DEVDIRB = "6ad4e0c941376f7df605fd57";
+  const ROUTES = [
+    ...B2.map(([m, suffix, policy]) => [m, suffix, policy, "id"]),
+    ...B1.map(([, m, suffix, policy]) => [m, suffix, policy, "tenantId"]),
+  ];
+  // Connection lifecycle routes: this file's handler stub does not serve them, so only the cross-tenant
+  // refusal is asserted here (their own-tenant behaviour: stage5c*.test.js).
+  const CROSS_ONLY = [
+    ["POST", "/auth-connections/c1/connect", "policy:tenant:admin", "id"],
+    ["POST", "/auth-connections/c1/connect/complete", "policy:tenant:admin", "id"],
+    ["POST", "/auth-connections/c1/test", "policy:tenant:admin", "id"],
+    ["POST", "/auth-connections/c1/disconnect", "policy:tenant:admin", "id"],
+    ["GET", "/auth-connections/c1/status", "policy:tenant.auth:read", "id"], // PDP P3
+    ["GET", "/auth-connections/default-role-options", "policy:tenant.auth:read", "id"], // PDP P3
+  ];
+  const CASES = [];
+  for (const caller of [MULTIAUTH, DEVTENANTB]) {
+    for (const target of [MULTIAUTH, DEVTENANTB, DEVDIRB]) {
+      for (const [m, suffix, policy, param] of [...ROUTES, ...(caller === target ? [] : CROSS_ONLY)]) CASES.push([caller === MULTIAUTH ? "MULTIAUTH" : "DEVTENANTB", target === MULTIAUTH ? "MULTIAUTH" : target === DEVTENANTB ? "DEVTENANTB" : "DEVDIRB", m, suffix, policy, param, caller, target]);
+    }
+  }
+  test.each(CASES)("SU of %s -> %s: %s /tenants/:id%s", async (_c, _t, m, suffix, policy, param, caller, target) => {
+    const res = await call(m, `/api/tenants/${target}${suffix}`, { tenant: caller, roles: ["SU"], body: m === "GET" ? undefined : { ...(param === "id" ? ownBody(suffix) : { status: "active" }), tenantId: target } });
+    expect(mockCalls).toContain(`pathGuard:${param}`);
+    if (caller === target && param === "id" && isLifecycle(m, suffix)) {
+      expect([res.status, res.body.error.code]).toEqual([403, "TENANT_LIFECYCLE_PLATFORM_ONLY"]); // P5 / D6
+      expect(hasPolicy()).toBe(false);
+      expect(mockTenantHandlerCalls).toHaveLength(0);
+    } else if (caller === target) {
+      expect(res.status).not.toBe(403);
+      expect(mockCalls).toContain(policy);
+    } else {
+      expect(res.status).toBe(403);
+      expect(res.body.error.tenantScopeViolation).toBe(true);
+      expect(hasPolicy()).toBe(false);
+      expect(hasController()).toBe(false);
+      expect(mockTenantHandlerCalls).toHaveLength(0);
+    }
+  });
+});
+
+describe("POST /tenants is a platform operation (Z5): platform:tenant:create only", () => {
+  beforeEach(() => { useTestSecret(); jest.spyOn(console, "info").mockImplementation(() => {}); });
+  afterEach(() => jest.restoreAllMocks());
+
+  test("a live principal holding platform:tenant:create can create: guard -> controller -> handler (no tenant PDP)", async () => {
+    installPrincipal({ permissions: ["platform:tenant:create"], userId: "6a00000000000000000000c1", tenantId: A });
+    const res = await call("POST", "/api/tenants", { roles: [], withBearer: true, plat: platClaim(), body: { name: "New", code: "NEW" } });
     expect(res.status).toBe(201);
-    expect(mockCalls).toEqual(["authenticate", "tenantContextWarn", "policy:tenant:create"]);
+    expect(mockCalls).toEqual(["authenticate", "tenantContextWarn"]);
     expect(mockTenantHandlerCalls.map((c) => c.name)).toEqual(["createTenant"]);
   });
 
-  test.each([[["ASU"]], [["GS"]], [[]]])("non-SU %p gets 403; policy/controller/handler not called", async (roles) => {
-    const res = await call("POST", "/api/tenants", { roles, body: { name: "New", code: "NEW", roles: ["SU"] } });
+  test.each([[["SU"]], [["ASU"]], [["GS"]], [[]]])("tenant actor %p (with '*') gets 403 PLATFORM_AUTHORITY_REQUIRED; policy/controller/handler not called", async (roles) => {
+    const res = await call("POST", "/api/tenants", { roles, withBearer: true, body: { name: "New", code: "NEW", roles: ["SU"], plat: platClaim() } });
     expect(res.status).toBe(403);
-    expect(res.body.error.superUserRequired).toBe(true);
+    expect(res.body.error.code).toBe("PLATFORM_AUTHORITY_REQUIRED");
     expect(hasPolicy()).toBe(false);
     expect(mockTenantHandlerCalls).toHaveLength(0);
   });
+
+  test("a principal WITHOUT platform:tenant:create (other platform codes) is denied", async () => {
+    installPrincipal({ permissions: ["platform:cache:admin", "platform:reference-data:manage", "platform:permission-catalogue:manage", "platform:tenant:read:any"], userId: "6a00000000000000000000c1", tenantId: A });
+    const res = await call("POST", "/api/tenants", { roles: ["SU"], withBearer: true, plat: platClaim(), body: { name: "New", code: "NEW" } });
+    expect(res.status).toBe(403);
+    expect(mockTenantHandlerCalls).toHaveLength(0);
+  });
+
+  test("disabled or stale-revision principal is denied; no bearer -> 401", async () => {
+    installPrincipal({ permissions: ["platform:tenant:create"], status: "disabled", userId: "6a00000000000000000000c1", tenantId: A });
+    expect((await call("POST", "/api/tenants", { roles: [], withBearer: true, plat: platClaim(), body: { code: "NEW" } })).status).toBe(403);
+    jest.restoreAllMocks(); jest.spyOn(console, "info").mockImplementation(() => {});
+    installPrincipal({ permissions: ["platform:tenant:create"], revision: 2, userId: "6a00000000000000000000c1", tenantId: A });
+    expect((await call("POST", "/api/tenants", { roles: [], withBearer: true, plat: platClaim(1), body: { code: "NEW" } })).status).toBe(403);
+    expect((await call("POST", "/api/tenants", { roles: ["SU"], body: { code: "NEW" } })).status).toBe(401);
+    expect(mockTenantHandlerCalls).toHaveLength(0);
+  });
 });
+

@@ -1,6 +1,7 @@
 const RoleHandler = require("../handlers/role.handler");
 const User = require("../models/user.model");
 const { AppError } = require("../errors/AppError");
+const { RoleClassError } = require("../helpers/roleClass");
 
 // Initialize roles
 module.exports.initializeRoles = async (req, res, next) => {
@@ -76,6 +77,9 @@ module.exports.updateRole = async (req, res, next) => {
   } catch (error) {
     if (error instanceof RoleHandler.RolePrivilegeError) {
       return next(AppError.forbidden(error.message, { code: error.code }));
+    }
+    if (error && error.code === "ROLE_CODE_IMMUTABLE") {
+      return next(new AppError("The code of a provisioned role cannot be changed", 409, "ROLE_CODE_IMMUTABLE"));
     }
     return next(AppError.internalServerError("Failed to update role"));
   }
@@ -175,6 +179,9 @@ module.exports.assignRolesToUser = async (req, res, next) => {
     if (error instanceof RoleHandler.RolePrivilegeError) {
       return next(AppError.forbidden(error.message, { code: error.code }));
     }
+    if (error instanceof RoleClassError) {
+      return next(AppError.conflict(error.message, { code: error.code, details: error.details }));
+    }
     console.error("[assignRolesToUser]", error.message);
     const message =
       error.message?.includes("Error assigning roles")
@@ -220,6 +227,9 @@ module.exports.syncRolesForUser = async (req, res, next) => {
   } catch (error) {
     if (error instanceof RoleHandler.RolePrivilegeError) {
       return next(AppError.forbidden(error.message, { code: error.code }));
+    }
+    if (error instanceof RoleClassError) {
+      return next(AppError.conflict(error.message, { code: error.code, details: error.details }));
     }
     const message =
       error.message?.includes("Error syncing roles")
@@ -356,6 +366,34 @@ module.exports.getUsersByPermission = async (req, res, next) => {
   }
 };
 
+/**
+ * POST /api/users/lookup  body: { ids: string[] }
+ * Id -> display name for users in the caller's own (verified) tenant (see
+ * RoleHandler.getUserDisplayNamesByIds). POST rather than GET so id lists never land in the
+ * gateway access log's query string.
+ */
+module.exports.lookupUserDisplayNames = async (req, res, next) => {
+  try {
+    // Tenant from the verified user token only (requireVerifiedUserToken), never from headers.
+    const tenantId = req.verifiedCaller?.tenantId;
+    if (!tenantId) return next(AppError.forbidden("Verified tenant context required"));
+    const ids = req.body?.ids;
+    if (!Array.isArray(ids)) {
+      return next(AppError.badRequest("ids array is required"));
+    }
+    if (ids.length > RoleHandler.USER_LOOKUP_MAX_IDS) {
+      return next(
+        AppError.badRequest(`Too many ids (max ${RoleHandler.USER_LOOKUP_MAX_IDS} per request)`)
+      );
+    }
+    const users = await RoleHandler.getUserDisplayNamesByIds(ids, tenantId);
+    res.status(200).json({ status: "success", data: users });
+  } catch (error) {
+    console.error("lookupUserDisplayNames failed:", error.message);
+    return next(AppError.internalServerError("Failed to look up users"));
+  }
+};
+
 module.exports.getUsersByRoles = async (req, res, next) => {
   try {
     const tenantId = req.ctx.tenantId;
@@ -467,7 +505,9 @@ module.exports.testDefaultRoleAssignment = async (req, res, next) => {
     const userWithRoles = await User.findOne({
       _id: testUser._id,
       tenantId,
-    }).populate("roles");
+    })
+      .populate("roles")
+      .select("-password -tokens"); // never return stored OAuth tokens
 
     res.status(201).json({
       status: "success",

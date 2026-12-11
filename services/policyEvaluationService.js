@@ -5,6 +5,11 @@ const { AppError } = require("../errors/AppError");
 const axios = require("axios");
 const roleHierarchyService = require("./roleHierarchyService");
 const permissionsService = require("./permissionsService");
+const {
+  isPlatformNamespace,
+  tenantPermissionGranted,
+  tenantWildcardCovers,
+} = require("../constants/permissionClassification");
 
 // Removed hardcoded DEFAULT_PERMISSIONS - now using database-driven permissionsService
 
@@ -38,6 +43,345 @@ const POLICY_VERSION = process.env.POLICY_VERSION || "1.0.0";
  * Get current policy version
  */
 const getPolicyVersion = () => POLICY_VERSION;
+// Part of every decision-cache key (see evaluatePolicy). Phase B / Z9: tenant SU retired.
+// P0 (PDP tenant invariant): bumped so no decision cached before the universal tenant invariant is reused.
+const PDP_DECISION_EPOCH = "p5-audience"; // P5: catalogue audience; the mode is added per call (decisionEpoch)
+// Phase B / Z9: SU is no longer a role. A token that still carries it predates the SU -> ASU migration
+// and must not be honoured at all (not even as a tenant wildcard): the user signs in again and gets
+// their current role (ASU). Never a reason to grant anything.
+const RETIRED_ROLE_CODES = Object.freeze(["SU"]);
+const carriesRetiredRole = (roles) =>
+  Array.isArray(roles) && roles.some((r) => RETIRED_ROLE_CODES.includes(String(typeof r === "string" ? r : r && r.code).trim().toUpperCase()));
+
+/**
+ * P0 TENANT INVARIANT (owner-approved). The tenant PDP decides only for a request whose target tenant equals
+ * the principal's VERIFIED tenant, for EVERY caller (ASU and non-ASU) and EVERY resource (including `tenant`):
+ *   - target or principal tenant missing/empty  -> DENY MISSING_TENANT_CONTEXT
+ *   - String(target) !== String(principal)      -> DENY TENANT_SCOPE_VIOLATION
+ * There is no platform branch here: platform authority is decided only by the platform evaluator
+ * (middlewares/requirePlatformPermission.js, middlewares/platformTenantAdmin.js) against the explicit
+ * allow-list constants/platformPermissions.js, and Rule 0 below denies the platform namespace in this PDP.
+ *
+ * PDP_TENANT_INVARIANT_MODE (read per call; unknown value -> enforce, fail closed):
+ *   enforce (default) - the invariant denies.
+ *   shadow            - the pre-P0 decision is returned and every invariant violation is logged as
+ *                       pdp.tenant_invariant.shadow: FULL principal and target tenant ids (tenant ids are not
+ *                       secrets or personal data; full ids so two tenants can never collide), resource, action,
+ *                       userType, old decision/reason -> new decision/reason. Never tokens, emails, names, roles or
+ *                       permission lists. (A cross-tenant `tenant` request on the token path is logged here with the
+ *                       invariant reason; under enforce the token entry check reports it as TENANT_MISMATCH.)
+ *                       and a PERMIT the invariant would deny is NOT cached.
+ *   off               - exactly the pre-P0 behaviour (rollback only).
+ * The flag only gates the NEW denials: the ASU own-tenant rule and the token-path TENANT_MISMATCH check for
+ * non-`tenant` resources are enforced in every mode, as before.
+ */
+const TENANT_INVARIANT_MODES = Object.freeze(["off", "shadow", "enforce"]);
+let warnedInvalidInvariantMode = false;
+function tenantInvariantMode() {
+  const raw = process.env.PDP_TENANT_INVARIANT_MODE;
+  if (raw === undefined || raw === "") return "enforce";
+  const mode = String(raw).trim().toLowerCase();
+  if (TENANT_INVARIANT_MODES.includes(mode)) return mode;
+  if (!warnedInvalidInvariantMode) {
+    warnedInvalidInvariantMode = true;
+    console.warn("[PDP] PDP_TENANT_INVARIANT_MODE has an unknown value; treated as enforce");
+  }
+  return "enforce";
+}
+const isBlankTenant = (v) => v === undefined || v === null || String(v).trim() === "";
+/** @returns {null|"MISSING_TENANT_CONTEXT"|"TENANT_SCOPE_VIOLATION"} */
+function tenantInvariantViolation(targetTenantId, principalTenantId) {
+  if (isBlankTenant(targetTenantId) || isBlankTenant(principalTenantId)) return "MISSING_TENANT_CONTEXT";
+  if (String(targetTenantId) !== String(principalTenantId)) return "TENANT_SCOPE_VIOLATION";
+  return null;
+}
+// Log value for a tenant id / short enum: String, capped (a caller-supplied target can be any value).
+const logValue = (v) => (isBlankTenant(v) ? null : String(v).slice(0, 64));
+function logInvariantShadow(ctx, violation, oldDecision) {
+  console.warn("[PDP] tenant-invariant shadow", JSON.stringify({
+    event: "pdp.tenant_invariant.shadow",
+    principalTenantId: logValue(ctx.userTenantId),
+    targetTenantId: logValue(ctx.tenantId),
+    resource: logValue(ctx.resource),
+    action: logValue(ctx.action),
+    userType: logValue(ctx.userType),
+    oldDecision: oldDecision.decision || null,
+    oldReason: oldDecision.reason || null,
+    newDecision: "DENY",
+    newReason: violation,
+    divergent: oldDecision.decision !== "DENY",
+    correlationId: logValue(ctx.correlationId),
+  }));
+}
+
+/**
+ * P4/P5 PERMISSION AUDIENCE (bounded-pdp-implementation-proposal §1 P4, P5).
+ *
+ * Audience rule: for the EXACT resource:action requested, the caller's verified userType must be admitted by the
+ * code's audience (CRM -> CRM; PORTAL/MEMBER -> PORTAL; BOTH -> both; SYSTEM / missing -> none), otherwise DENY
+ * AUDIENCE_MISMATCH. It replaces the legacy per-resource category rule for that action only, at the category
+ * rule's position - after the "holds a permission on this resource" gate and before the action / exact-permission
+ * stages, so it can never skip them. Rules 0-1 (platform namespace, retired SU, tenant invariant, ASU own-tenant
+ * admin) run before it and are unchanged in every mode.
+ *
+ * PDP_AUDIENCE_MODE (read per call):
+ *   off (unset / "")  the audience is ignored (legacy category rule).
+ *   shadow            the legacy decision is RETURNED (and cached); the PROPOSED audience decision (stored catalogue
+ *                     audience, else constants/permissionAudience.js; stored LEGACY = legacy rule) is computed
+ *                     alongside and logged as pdp.audience.shadow only when the final decisions differ.
+ *   enforce           the CATALOGUE-ONLY audience decision is returned (catalogueAudienceDecision): the committed
+ *                     map is never consulted. Per exact resource:action, over the active rows:
+ *                       all rows LEGACY                      -> legacy category rule (deliberate)
+ *                       all rows one typed value             -> the audience rule
+ *                       any row with no audience             -> DENY AUDIENCE_DATA_MISSING   (not back-filled)
+ *                       any row with an unknown value        -> DENY AUDIENCE_DATA_INVALID
+ *                       rows disagree (incl. LEGACY + typed) -> DENY AUDIENCE_ALIAS_CONFLICT
+ *                       no row for the exact action          -> DENY AUDIENCE_DATA_MISSING
+ *                       the in-code fallback catalogue       -> DENY CATALOGUE_UNAVAILABLE (fallback rows are
+ *                                                               tagged source:"fallback" by permissionsService)
+ *                     None of these can fall back to the broader legacy rule; each data-quality denial is logged
+ *                     as pdp.audience.enforce.data (rate-limited).
+ *   anything else     -> enforce, with a one-time warning (fail closed; same as PDP_TENANT_INVARIANT_MODE).
+ * Decision cache: the mode is part of the token-path cache identity (see decisionEpoch()), so switching mode in either
+ * direction never reads back a decision cached under the other mode. Calling services' policy clients keep their own
+ * in-memory 5-minute caches and must be recreated on every switch (rollout procedure).
+ * Cache hits are never shadow-evaluated: the token path answers from its decision cache before applyPolicyRules,
+ * and the calling services' policy clients answer from their own caches without reaching this service.
+ */
+const {
+  PROPOSED_AUDIENCE,
+  audienceClassOf,
+  audienceAdmits,
+} = require("../constants/permissionAudience");
+
+const AUDIENCE_MODES = Object.freeze(["off", "shadow", "enforce"]);
+const CATALOGUE_AUDIENCE_VALUES = Object.freeze(["CRM", "PORTAL", "BOTH", "LEGACY"]);
+const AUDIENCE_DATA_REASONS = Object.freeze([
+  "AUDIENCE_DATA_MISSING",
+  "AUDIENCE_DATA_INVALID",
+  "AUDIENCE_ALIAS_CONFLICT",
+  "CATALOGUE_UNAVAILABLE",
+]);
+
+let warnedAudienceMode = false;
+function audienceMode() {
+  const raw = process.env.PDP_AUDIENCE_MODE;
+  if (raw === undefined || raw === "") return "off";
+  const mode = String(raw).trim().toLowerCase();
+  if (AUDIENCE_MODES.includes(mode)) return mode;
+  if (!warnedAudienceMode) {
+    warnedAudienceMode = true;
+    console.warn("[PDP] PDP_AUDIENCE_MODE has an unknown value; treated as enforce (fail closed)");
+  }
+  return "enforce";
+}
+
+const exactRows = (resourcePermissions, action) =>
+  (resourcePermissions || []).filter(
+    (p) => p && p.action && String(p.action).toLowerCase() === String(action || "").toLowerCase(),
+  );
+
+/**
+ * SHADOW / comparison: PROPOSED audience decision (stored typed audience, else the committed map; stored LEGACY =
+ * deliberately legacy and contributes nothing). Never used to return a decision.
+ * @returns {null|{decision, reason, audience, source}} null -> no audience applies (legacy category rule).
+ */
+function audienceDecision(resourcePermissions, action, userType) {
+  const exact = exactRows(resourcePermissions, action);
+  const audiences = [];
+  const sources = new Set();
+  for (const p of exact) {
+    if (p.audience === "LEGACY") continue;
+    if (p.audience) {
+      audiences.push(p.audience);
+      sources.add("stored");
+    } else if (PROPOSED_AUDIENCE[p.code]) {
+      audiences.push(PROPOSED_AUDIENCE[p.code]);
+      sources.add("map");
+    }
+  }
+  if (audiences.length === 0) return null;
+  const uniq = [...new Set(audiences)].sort();
+  const audience = uniq.join("+");
+  const source = [...sources].sort().join("+");
+  const cls = audienceClassOf(userType);
+  const admitted = uniq.every((a) => audienceAdmits(a, cls));
+  return admitted
+    ? { decision: "PERMIT", reason: "AUDIENCE_GRANTED", audience, source }
+    : { decision: "DENY", reason: "AUDIENCE_MISMATCH", audience, source };
+}
+
+/**
+ * ENFORCE: catalogue-only audience decision (see the table above). Never reads the committed map.
+ * @returns {null|{decision, reason, audience, source}} null -> every exact row is LEGACY (legacy category rule).
+ */
+function catalogueAudienceDecision(resourcePermissions, action, userType) {
+  const rows = resourcePermissions || [];
+  const deny = (reason, audience = null) => ({ decision: "DENY", reason, audience, source: "catalogue" });
+  if (rows.some((p) => p && p.source === "fallback")) return deny("CATALOGUE_UNAVAILABLE");
+  const exact = exactRows(rows, action);
+  if (exact.length === 0) return deny("AUDIENCE_DATA_MISSING");
+  const values = exact.map((p) => (p.audience == null || p.audience === "" ? null : String(p.audience)));
+  if (values.some((v) => v === null)) return deny("AUDIENCE_DATA_MISSING");
+  if (values.some((v) => !CATALOGUE_AUDIENCE_VALUES.includes(v))) return deny("AUDIENCE_DATA_INVALID");
+  const uniq = [...new Set(values)];
+  if (uniq.length > 1) return deny("AUDIENCE_ALIAS_CONFLICT", uniq.sort().join("+"));
+  if (uniq[0] === "LEGACY") return null;
+  const cls = audienceClassOf(userType);
+  return audienceAdmits(uniq[0], cls)
+    ? { decision: "PERMIT", reason: "AUDIENCE_GRANTED", audience: uniq[0], source: "catalogue" }
+    : deny("AUDIENCE_MISMATCH", uniq[0]);
+}
+
+let audienceEnforceDataLogged = 0;
+function logAudienceEnforceData(ctx, aud) {
+  audienceEnforceDataLogged += 1;
+  if (audienceEnforceDataLogged > 20 && audienceEnforceDataLogged % 100 !== 0) return;
+  console.warn("[PDP] audience enforce data", JSON.stringify({
+    event: "pdp.audience.enforce.data",
+    reason: aud.reason,
+    audience: aud.audience || null,
+    resource: logValue(ctx.resource),
+    action: logValue(ctx.action),
+    userType: logValue(ctx.userType),
+    countSoFar: audienceEnforceDataLogged,
+  }));
+}
+
+/** Test / operations hook: restart the enforce data-quality log rate limit. */
+function resetAudienceEnforceDataLog() {
+  audienceEnforceDataLogged = 0;
+}
+
+/** Part of the token-path decision-cache identity: semantics epoch + audience mode (decisions differ per mode). */
+function decisionEpoch() {
+  return `${PDP_DECISION_EPOCH}|aud:${audienceMode()}`;
+}
+
+function logAudienceShadow(ctx, oldDecision, newDecision) {
+  console.warn("[PDP] audience shadow", JSON.stringify({
+    event: "pdp.audience.shadow",
+    resource: logValue(ctx.resource),
+    action: logValue(ctx.action),
+    userType: logValue(ctx.userType),
+    oldDecision: oldDecision.decision || null,
+    oldReason: oldDecision.reason || null,
+    newDecision: newDecision.decision || null,
+    newReason: newDecision.reason || null,
+    audience: newDecision.audience || null,
+    audienceSource: newDecision.audienceSource || null,
+    principalTenantId: logValue(ctx.userTenantId),
+    targetTenantId: logValue(ctx.tenantId),
+    correlationId: logValue(ctx.correlationId),
+  }));
+}
+
+/**
+ * Shadow observability (failures are swallowed, and the shadow evaluation is awaited on the request path, so
+ * both must be measured, not inferred):
+ *   - a FAILURE is either an exception, or the audience pass reporting RESOURCE_EVALUATION_ERROR where the legacy
+ *     pass did not (evaluateResourcePolicy catches internally, so an audience-code fault surfaces as that reason,
+ *     never as a divergence). Each failure is logged as pdp.audience.shadow.error {resource, action, userType,
+ *     kind, errorName} - the first AUDIENCE_SHADOW_ERROR_LOG_LIMIT per process, then every 100th - and counted.
+ *   - LATENCY of the shadow pass alone (process.hrtime) is accumulated: count, total, max, and buckets.
+ *   - pdp.audience.shadow.stats {evaluated, divergent, failed, ms*} is logged every AUDIENCE_SHADOW_STATS_EVERY
+ *     shadow evaluations or 5 minutes, whichever comes first; getAudienceShadowStats() returns the same snapshot
+ *     for an in-container read during the DEV window.
+ */
+const AUDIENCE_SHADOW_ERROR_LOG_LIMIT = 20;
+const AUDIENCE_SHADOW_STATS_EVERY = 200;
+const AUDIENCE_SHADOW_STATS_MS = 5 * 60 * 1000;
+const LATENCY_BUCKETS_MS = Object.freeze([1, 5, 20, 100]);
+const newShadowStats = () => ({
+  evaluated: 0,
+  divergent: 0,
+  failed: 0,
+  msTotal: 0,
+  msMax: 0,
+  msBuckets: { le1: 0, le5: 0, le20: 0, le100: 0, gt100: 0 },
+  since: new Date().toISOString(),
+});
+let shadowStats = newShadowStats();
+let shadowStatsLoggedAt = Date.now();
+
+function recordShadowLatency(ms) {
+  shadowStats.msTotal += ms;
+  if (ms > shadowStats.msMax) shadowStats.msMax = ms;
+  const b = LATENCY_BUCKETS_MS.find((x) => ms <= x);
+  shadowStats.msBuckets[b === undefined ? "gt100" : `le${b}`] += 1;
+}
+
+function getAudienceShadowStats() {
+  const s = shadowStats;
+  return {
+    ...s,
+    msBuckets: { ...s.msBuckets },
+    msTotal: Math.round(s.msTotal * 1000) / 1000,
+    msMax: Math.round(s.msMax * 1000) / 1000,
+    msAvg: s.evaluated ? Math.round((s.msTotal / s.evaluated) * 1000) / 1000 : 0,
+  };
+}
+
+function resetAudienceShadowStats() {
+  shadowStats = newShadowStats();
+  shadowStatsLoggedAt = Date.now();
+}
+
+function maybeLogShadowStats() {
+  const due = shadowStats.evaluated % AUDIENCE_SHADOW_STATS_EVERY === 0 || Date.now() - shadowStatsLoggedAt >= AUDIENCE_SHADOW_STATS_MS;
+  if (!due) return;
+  shadowStatsLoggedAt = Date.now();
+  console.warn("[PDP] audience shadow stats", JSON.stringify({ event: "pdp.audience.shadow.stats", ...getAudienceShadowStats() }));
+}
+
+function logShadowFailure(ctx, kind, errorName) {
+  shadowStats.failed += 1;
+  const n = shadowStats.failed;
+  if (n > AUDIENCE_SHADOW_ERROR_LOG_LIMIT && n % 100 !== 0) return;
+  console.warn("[PDP] audience shadow error", JSON.stringify({
+    event: "pdp.audience.shadow.error",
+    kind,
+    errorName: logValue(errorName),
+    resource: logValue(ctx.resource),
+    action: logValue(ctx.action),
+    userType: logValue(ctx.userType),
+    failedSoFar: n,
+  }));
+}
+
+/** Shadow: compare the legacy decision with the audience decision; log only a divergence; never throw. */
+async function shadowAudience(context, oldDecision) {
+  const t0 = process.hrtime.bigint();
+  try {
+    const newDecision = await applyTenantPolicyRules(context, { useAudience: true });
+    if (newDecision.reason === "RESOURCE_EVALUATION_ERROR" && oldDecision.reason !== "RESOURCE_EVALUATION_ERROR") {
+      logShadowFailure(context, "evaluation_error", newDecision.reason);
+    } else if (newDecision.decision !== oldDecision.decision) {
+      shadowStats.divergent += 1;
+      logAudienceShadow(context, oldDecision, newDecision);
+    }
+  } catch (err) {
+    logShadowFailure(context, "exception", err && err.name);
+  } finally {
+    try {
+      shadowStats.evaluated += 1;
+      recordShadowLatency(Number(process.hrtime.bigint() - t0) / 1e6);
+      maybeLogShadowStats();
+    } catch (_e) {
+      /* observability must never affect the request */
+    }
+  }
+}
+
+/**
+ * Old vs proposed decision for one context, without logging and regardless of PDP_AUDIENCE_MODE. Used by the
+ * read-only comparison harness and tests; never by a request path.
+ */
+async function compareAudienceDecision(context, { source = "proposed" } = {}) {
+  const oldDecision = await applyTenantPolicyRules(context);
+  const newDecision = await applyTenantPolicyRules(context, { useAudience: true, audienceSource: source });
+  return { oldDecision, newDecision, divergent: oldDecision.decision !== newDecision.decision };
+}
 
 /**
  * Invalidate cache entries for a specific tenant or all entries
@@ -232,12 +576,12 @@ const evaluatePolicyInternal = async (request) => {
       };
     }
 
-    // Step 4: Apply tenant isolation check (skip for tenant resource as it's handled in resource policy)
-    if (
-      resource !== "tenant" &&
-      context.tenantId &&
-      context.tenantId !== user.tenantId
-    ) {
+    // Step 4: Apply tenant isolation check. P0: no longer skipped for the `tenant` resource (that skip let a
+    // cross-tenant `tenant` request reach applyPolicyRules); "off" restores the pre-P0 skip (rollback only).
+    const invariantMode = tenantInvariantMode();
+    const step4Mismatch = !!context.tenantId && String(context.tenantId) !== String(user.tenantId);
+    // (shadow: a cross-tenant `tenant` request continues to applyPolicyRules, which logs it with old -> new.)
+    if (step4Mismatch && (resource !== "tenant" || invariantMode === "enforce")) {
       return {
         decision: "DENY",
         reason: "TENANT_MISMATCH",
@@ -265,8 +609,8 @@ const evaluatePolicyInternal = async (request) => {
     //
     // INVARIANT: the authorization cache key must include EVERY verified
     // identity attribute the PDP consumes for an allow/deny decision. Today
-    // applyPolicyRules decides on userType (category match), roles (SU
-    // short-circuit + role-level fallback) and permissions (canonical match),
+    // applyPolicyRules decides on userType (category match), roles (ASU own-
+    // tenant admin rule + role-level fallback) and permissions (canonical match),
     // scoped by tenant — so all of those are in the digest below, with
     // deterministic property ordering. If future PDP logic becomes
     // context/ABAC dependent, this key MUST be updated to include those
@@ -277,6 +621,9 @@ const evaluatePolicyInternal = async (request) => {
       .createHash("sha256")
       .update(
         JSON.stringify({
+          // Phase B / Z9 decision epoch: no decision cached before the tenant-SU retirement (e.g. a
+          // legacy SU PERMIT) can ever be read back - bump when PDP semantics change.
+          pdp: decisionEpoch(),
           id: user.id,
           tenantId: user.tenantId,
           userType: user.userType || null,
@@ -292,7 +639,7 @@ const evaluatePolicyInternal = async (request) => {
 
     // Step 6: Cache lookup — reached only AFTER successful cryptographic
     // verification of the token.
-    const cachedResult = await cache.get(cacheKey);
+    const cachedResult = cacheKey ? await cache.get(cacheKey) : null;
     if (cachedResult) {
       return {
         ...cachedResult,
@@ -322,12 +669,19 @@ const evaluatePolicyInternal = async (request) => {
       correlationId: context.correlationId,
     };
 
-    // Step 8: Cache the result (fire and forget - don't wait)
-    cache
-      .set(cacheKey, result)
-      .catch((err) =>
-        console.warn("Failed to cache policy result:", err.message)
-      );
+    // Step 8: Cache the result (fire and forget - don't wait). No tenant -> no cache key -> not cached.
+    // P0 shadow: a PERMIT the invariant would deny is never cached, so switching shadow -> enforce takes effect
+    // immediately instead of after the cache TTL.
+    const shadowDivergent =
+      result.decision === "PERMIT" &&
+      tenantInvariantViolation(authContext.tenantId, authContext.userTenantId) !== null;
+    if (cacheKey && !shadowDivergent) {
+      cache
+        .set(cacheKey, result)
+        .catch((err) =>
+          console.warn("Failed to cache policy result:", err.message)
+        );
+    }
 
     return result;
   } catch (error) {
@@ -439,11 +793,66 @@ const validateToken = async (token) => {
 const applyPolicyRules = async (context) => {
   const { roles, permissions, resource, action, tenantId } = context;
 
-  // Rule 1: Super User bypasses all authorization
-  if (roleHierarchyService.isSuperUser(roles)) {
+  // Rule 0 (Phase B / Z3): this is the TENANT policy decision point. A platform-namespace resource is
+  // platform authority, decided only by the platform evaluator (middlewares/requirePlatformPermission.js)
+  // from a PlatformPrincipal - never here, never by "*", never by the ASU tenant-admin rule below.
+  if (isPlatformNamespace(String(resource || "")) || isPlatformNamespace(`${resource}:${action}`)) {
+    return { decision: "DENY", reason: "PLATFORM_PERMISSION_NOT_TENANT_EVALUABLE" };
+  }
+
+  // Rule 0b (Phase B / Z9): a token still carrying the retired tenant SU role is refused outright.
+  if (carriesRetiredRole(roles)) {
+    return { decision: "DENY", reason: "RETIRED_ROLE_REAUTH_REQUIRED" };
+  }
+
+  // Rule 0c (P0 TENANT INVARIANT, see tenantInvariantViolation): every caller, every resource - including
+  // `tenant` - is decided only inside the principal's own verified tenant. Missing either side fails closed.
+  // Ordered after the platform-namespace and retired-SU refusals (their reason codes are pinned) and before
+  // ASU, so ASU (an own-tenant admin) can never be cross-tenant.
+  const invariantViolation = tenantInvariantViolation(tenantId, context.userTenantId);
+  const audMode = audienceMode();
+  // P5: enforce returns the catalogue-only audience decision; off / shadow return the legacy decision.
+  const tenantRuleOptions = audMode === "enforce" ? { useAudience: true, audienceSource: "catalogue" } : {};
+  let decision;
+  if (invariantViolation) {
+    const mode = tenantInvariantMode();
+    if (mode === "enforce") return { decision: "DENY", reason: invariantViolation };
+    decision = await applyTenantPolicyRules(context, tenantRuleOptions);
+    if (mode === "shadow") logInvariantShadow(context, invariantViolation, decision);
+  } else {
+    decision = await applyTenantPolicyRules(context, tenantRuleOptions);
+  }
+  // P4: audience shadow - observes only; the returned decision is always the legacy one.
+  if (audMode === "shadow") await shadowAudience(context, decision);
+  return decision;
+};
+
+/**
+ * Rules 1-5 (ASU own-tenant rule, then resource / action / permission), reached only after Rules 0-0c.
+ * options.useAudience (P4 shadow / comparison only): the resource stage applies the proposed audience rule.
+ */
+const applyTenantPolicyRules = async (context, options = {}) => {
+  const { roles, tenantId } = context;
+
+  // Rule 1 (Phase B / Z9): ASU own-tenant administrative authority. The legacy tenant SU is retired;
+  // ASU is the highest tenant role and this is an explicit tenant-admin rule, not a bypass. Order:
+  // authentication and the trusted internal tenant (callers), Rule 0 above (a platform-namespace request
+  // is ALWAYS denied here - only a PlatformPrincipal with the exact platform permission is authorized,
+  // by the platform evaluator), then the tenant boundary below (the request tenant must be the actor's
+  // own internal tenant), then ASU. Security invariants intentionally stronger than tenant
+  // administration - the A14 GLOBAL_DATA_FROZEN freeze, tenant / User ownership immutability,
+  // identity binding, platform catalogue / cache / reference-data protections - are enforced by the
+  // services and models after this decision; a PERMIT here never overrides them. Never cross-tenant.
+  if (roleHierarchyService.isTenantAdmin(roles)) {
+    if (!tenantId || !context.userTenantId) {
+      return { decision: "DENY", reason: "MISSING_TENANT_CONTEXT" };
+    }
+    if (String(tenantId) !== String(context.userTenantId)) {
+      return { decision: "DENY", reason: "TENANT_SCOPE_VIOLATION" };
+    }
     return {
       decision: "PERMIT",
-      reason: "SUPER_USER_BYPASS",
+      reason: "ASU_OWN_TENANT_ADMIN",
     };
   }
 
@@ -456,7 +865,7 @@ const applyPolicyRules = async (context) => {
   }
 
   // Rule 3: Resource-specific policy evaluation
-  const resourcePolicy = await evaluateResourcePolicy(context);
+  const resourcePolicy = await evaluateResourcePolicy(context, options);
   if (resourcePolicy.decision !== "PERMIT") {
     return resourcePolicy;
   }
@@ -474,10 +883,16 @@ const applyPolicyRules = async (context) => {
   }
 
   // Default: Permit if all checks pass
-  return {
+  const permit = {
     decision: "PERMIT",
     reason: "POLICY_SATISFIED",
   };
+  // P4 shadow / comparison only: keep which audience admitted the request (for the shadow log).
+  if (options.useAudience && resourcePolicy.audience) {
+    permit.audience = resourcePolicy.audience;
+    permit.audienceSource = resourcePolicy.audienceSource;
+  }
+  return permit;
 };
 
 /**
@@ -485,7 +900,7 @@ const applyPolicyRules = async (context) => {
  * @param {Object} context - Authorization context
  * @returns {Object} Policy decision
  */
-const evaluateResourcePolicy = async (context) => {
+const evaluateResourcePolicy = async (context, options = {}) => {
   const { resource, userType, roles, permissions, tenantId, userTenantId } =
     context;
 
@@ -528,7 +943,7 @@ const evaluateResourcePolicy = async (context) => {
         (perm) =>
           resourcePermissionCodes.includes(perm) || // Check code format (backward compatibility)
           resourcePermissionCanonical.includes(perm) || // Check canonical format (current format)
-          permissions.includes("*") // Wildcard
+          tenantWildcardCovers(permissions, String(resource)) // Tenant wildcard (never platform)
       );
 
     // Phase 1C-2G: the former "via roles" fallback (permissionsService.hasAnyPermission, which
@@ -554,20 +969,11 @@ const evaluateResourcePolicy = async (context) => {
       };
     }
 
-    // Special handling for tenant resource - ASU can only manage their own tenant
+    // Special handling for tenant resource - ASU can only manage their own tenant (Phase B / Z9: the
+    // legacy tenant SU is retired; cross-tenant tenant administration is PlatformPrincipal-only, Z6).
     if (resource === "tenant") {
       const hasASURole = roles.includes("ASU");
-      const hasSURole = roles.includes("SU");
 
-      // SU can manage any tenant globally
-      if (hasSURole) {
-        return {
-          decision: "PERMIT",
-          reason: "SUPER_USER_GLOBAL_ACCESS",
-        };
-      }
-
-      // ASU can only manage their own tenant
       if (hasASURole) {
         if (!tenantId || !userTenantId) {
           return {
@@ -587,6 +993,23 @@ const evaluateResourcePolicy = async (context) => {
           decision: "PERMIT",
           reason: "ASU_OWN_TENANT_ACCESS",
         };
+      }
+    }
+
+    // P4 (shadow / comparison only): the proposed audience rule for the exact action replaces the category
+    // rule below; no audience on the exact row -> the category rule, unchanged.
+    if (options.useAudience) {
+      const aud =
+        options.audienceSource === "catalogue"
+          ? catalogueAudienceDecision(resourcePermissions, context.action, userType)
+          : audienceDecision(resourcePermissions, context.action, userType);
+      if (aud && options.audienceSource === "catalogue" && AUDIENCE_DATA_REASONS.includes(aud.reason)) {
+        logAudienceEnforceData(context, aud);
+      }
+      if (aud) {
+        return aud.decision === "PERMIT"
+          ? { decision: "PERMIT", reason: "RESOURCE_ACCESS_GRANTED", audience: aud.audience, audienceSource: aud.source }
+          : { decision: "DENY", reason: aud.reason, audience: aud.audience, audienceSource: aud.source };
       }
     }
 
@@ -686,7 +1109,7 @@ const evaluateActionPolicy = async (context) => {
       minRoleLevel: 80, // DIR level and above
     },
     super_admin: {
-      minRoleLevel: 100, // SU only
+      minRoleLevel: 100, // no tenant role holds level 100 (Phase B / Z9: SU retired) - reserved
     },
   };
 
@@ -704,7 +1127,7 @@ const evaluateActionPolicy = async (context) => {
     const requiredPermission = `${resource.toLowerCase()}:${action.toLowerCase()}`;
 
     // Check for exact match or wildcard (permissions already normalized)
-    if (permissions.includes(requiredPermission) || permissions.includes("*")) {
+    if (tenantPermissionGranted(permissions, requiredPermission)) {
       return {
         decision: "PERMIT",
         reason: "ACTION_AUTHORIZED_BY_PERMISSION",
@@ -753,7 +1176,7 @@ const evaluatePermissionPolicy = async (context) => {
 
     if (!requiredPermission) {
       // If no specific permission found in database, check if there's a wildcard permission
-      const hasWildcardPermission = permissions.includes("*");
+      const hasWildcardPermission = tenantWildcardCovers(permissions, `${resource}:${action}`);
       if (hasWildcardPermission) {
         return {
           decision: "PERMIT",
@@ -783,9 +1206,7 @@ const evaluatePermissionPolicy = async (context) => {
     const requiredPermissionCanonical = `${resource.toLowerCase()}:${action.toLowerCase()}`;
 
     // Check if user has the required permission (direct comparison - permissions already normalized)
-    const hasPermission =
-      permissions.includes(requiredPermissionCanonical) || // Canonical format: portal:create
-      permissions.includes("*"); // Wildcard
+    const hasPermission = tenantPermissionGranted(permissions, requiredPermissionCanonical); // exact or tenant "*"
 
     if (!hasPermission) {
       console.log(`Permission check failed for ${resource}:${action}`, {
@@ -854,13 +1275,19 @@ const getEffectivePermissions = async (token, resource) => {
       };
     }
 
-    // Super User has all permissions
-    if (roleHierarchyService.isSuperUser(roles)) {
+    if (carriesRetiredRole(roles)) {
+      return { success: false, permissions: [], error: "Sign in again", reason: "RETIRED_ROLE_REAUTH_REQUIRED" };
+    }
+    // Phase B / Z9: ASU is the full administrator of its OWN tenant. Shown as the tenant wildcard "*"
+    // (scope "tenant": never platform authority - a platform-namespace resource is not summarised this
+    // way, and the PDP never lets "*" cover the platform namespace).
+    if (roleHierarchyService.isTenantAdmin(roles) && !isPlatformNamespace(String(resource || ""))) {
       return {
         success: true,
         permissions: ["*"],
+        scope: "tenant",
         roles: roles,
-        reason: "SUPER_USER",
+        reason: "ASU_OWN_TENANT_ADMIN",
       };
     }
 
@@ -905,8 +1332,7 @@ const getResourcePermissions = async (resource, roles, permissions) => {
 
     // Filter permissions user actually has
     return resourcePermissions.filter(
-      (permission) =>
-        permissions.includes(permission) || permissions.includes("*")
+      (permission) => tenantPermissionGranted(permissions, permission)
     );
   } catch (error) {
     console.error("Error getting resource permissions:", error);
@@ -1057,13 +1483,19 @@ const getEffectivePermissionsWithHeaders = async (headers, resource) => {
       console.warn("Failed to parse x-user-permissions:", e.message);
     }
 
-    // Super User has all permissions
-    if (roleHierarchyService.isSuperUser(roles)) {
+    if (carriesRetiredRole(roles)) {
+      return { success: false, permissions: [], error: "Sign in again", reason: "RETIRED_ROLE_REAUTH_REQUIRED" };
+    }
+    // Phase B / Z9: ASU is the full administrator of its OWN tenant. Shown as the tenant wildcard "*"
+    // (scope "tenant": never platform authority - a platform-namespace resource is not summarised this
+    // way, and the PDP never lets "*" cover the platform namespace).
+    if (roleHierarchyService.isTenantAdmin(roles) && !isPlatformNamespace(String(resource || ""))) {
       return {
         success: true,
         permissions: ["*"],
+        scope: "tenant",
         roles: roles,
-        reason: "SUPER_USER",
+        reason: "ASU_OWN_TENANT_ADMIN",
       };
     }
 
@@ -1097,6 +1529,18 @@ module.exports = {
   getEffectivePermissionsWithHeaders,
   validateToken,
   applyPolicyRules,
+  tenantInvariantMode,
+  tenantInvariantViolation,
+  audienceMode,
+  audienceDecision,
+  catalogueAudienceDecision,
+  compareAudienceDecision,
+  decisionEpoch,
+  resetAudienceEnforceDataLog,
+  AUDIENCE_DATA_REASONS,
+  getAudienceShadowStats,
+  resetAudienceShadowStats,
+  PDP_DECISION_EPOCH,
   getPolicyVersion,
   invalidateCache,
   cache, // Export cache for management

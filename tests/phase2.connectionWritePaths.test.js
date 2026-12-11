@@ -108,10 +108,23 @@ jest.mock("@membership/policy-middleware", () => ({
   tenantContextMiddleware: () => (req, res, next) => next(),
 }));
 jest.mock("../services/roleHierarchyService", () => ({
-  isSuperUser: (r) => !!r && r.includes("SU"), isAssistantSuperUser: () => false, isSystemAdmin: () => false,
+  isTenantAdmin: (r) => !!r && r.includes("ASU"), isAssistantSuperUser: () => false, isSystemAdmin: () => false,
   getHighestRoleLevel: () => 1, hasMinimumRole: () => false,
 }));
 jest.mock("../helpers/policyAdapter.js", () => ({ defaultPolicyAdapter: { middleware: () => (req, res, next) => next() } }));
+// Phase B / Z5: POST /tenants is platform-authorized (platform:tenant:create, route-enforce). These suites
+// test connection handling BEHIND that guard, so the platform evaluator is stubbed to allow exactly that code
+// (the guard itself is covered by tests/platformRoutes.z5.test.js).
+process.env.PLATFORM_AUTH_MODE = "shadow";
+jest.mock("../services/platformAuthorizationService", () => ({
+  REASONS: { NO_PLAT: "no_plat" },
+  evaluatePlatformPermission: async ({ permission }) => (permission === "platform:tenant:create"
+    ? { allowed: true, status: 200, reason: "allowed", pid: "6a0000000000000000000a07", tokenRev: 1, currentRev: 1, revMatch: true }
+    // Z6: every other code answers as for a tenant actor (no platform claim), so the shared tenant routes
+    // dispatch to their unchanged tenant chain (middlewares/platformTenantAdmin.js; covered by tests/platformTenantAdmin.z6.test.js).
+    : { allowed: false, status: 403, reason: "no_plat", pid: null, tokenRev: null, currentRev: null, revMatch: null }),
+}));
+jest.mock("../services/platformAuditService", () => ({ auditAuthzDecision: () => {}, auditTenantCreated: () => {}, auditTenantCreateFailed: () => {}, auditClaimDecision: () => {} }));
 jest.mock("../middlewares/auth", () => {
   const actual = jest.requireActual("../middlewares/auth");
   return {
@@ -120,7 +133,9 @@ jest.mock("../middlewares/auth", () => {
     authenticate: (req, res, next) => {
       const t = req.headers["x-test-tenant"];
       if (t || req.headers["x-test-roles"]) {
-        req.ctx = { tenantId: t, userId: "c00000000000000000000009", roles: JSON.parse(req.headers["x-test-roles"] || "[]") };
+        // PDP P3: the tenant field groups / auth-config reads are decided on literal token claims; the tenant
+        // administrator actors of this suite carry the computed "*" their real token has.
+        req.ctx = { tenantId: t, userId: "c00000000000000000000009", roles: JSON.parse(req.headers["x-test-roles"] || "[]"), permissions: JSON.parse(req.headers["x-test-perms"] || '["*"]') };
       }
       next();
     },
@@ -149,6 +164,9 @@ afterAll(() => {
 });
 
 beforeEach(() => {
+  // Stage 5c-3: the activation guard does a directory-wide revoked-history lookup on DirectoryClaim
+  // (isActivationBlockedByDisconnect); no history exists in this suite.
+  jest.spyOn(require("../models/directoryClaim.model"), "find").mockImplementation(() => ({ lean: async () => [] }));
   mockReset();
   jest.spyOn(console, "error").mockImplementation(() => {});
   jest.spyOn(console, "log").mockImplementation(() => {});
@@ -182,6 +200,11 @@ const conns = (t) => mockState.tenants[t].authenticationConnections;
 const newConn = (o) => ({ connectionType: ENTRA, issuerUrl: "https://login.microsoftonline.com/n/v2.0", directoryId: mockGuid("new"), audience: "aud", ...o });
 
 describe("POST /tenants/:id/auth-connections", () => {
+  // These tests add an Entra connection; an organisation may have only one ACTIVE Entra connection
+  // (Stage 4 identity rule), so the stored one is inactive here.
+  beforeEach(() => {
+    mockState.tenants[A].authenticationConnections[0].isActive = false;
+  });
   test("automatic without a default role -> 400, nothing saved", async () => {
     const r = await call("POST", P(A), { body: newConn({ autoProvisionUsers: true }) });
     expect(r.status).toBe(400);
@@ -318,10 +341,13 @@ describe("POST /tenants with connections", () => {
 
 describe("GET /tenants/:id/auth-connections/default-role-options", () => {
   const opts = (t, type, o) => call("GET", `${P(t)}/default-role-options?connectionType=${encodeURIComponent(type)}`, o);
-  test("SU editing another organisation gets THAT organisation's eligible roles", async () => {
+  // Phase A / A16 SU closure (temporary until Phase B): the legacy per-tenant SU is tenant-scoped.
+  test("SU cannot read another organisation's eligible roles (403); its own organisation still works", async () => {
     const r = await opts(B, ENTRA, { tenant: A, roles: ["SU"] });
-    expect(r.status).toBe(200);
-    expect(r.body.data.map((x) => x._id)).toEqual([REO_B]);
+    expect(r.status).toBe(403);
+    const own = await opts(B, ENTRA, { tenant: B, roles: ["SU"] });
+    expect(own.status).toBe(200);
+    expect(own.body.data.map((x) => x._id)).toEqual([REO_B]);
   });
   test("only active, non-privileged roles of the matching type", async () => {
     expect((await opts(A, ENTRA)).body.data.map((x) => x.code)).toEqual(["REO"]);

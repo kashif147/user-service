@@ -22,13 +22,30 @@ router.use("/api", require("./b2cConnector.routes"));
 router.use("/api", require("./tenantLifecycle.routes"));
 router.use("/api", require("./internalRoleAccess.routes"));
 router.use("/api", require("./internalMsTokenVerification.routes"));
+// Phase B / Z5 (D4): central platform-auth check - outside /api on purpose (not proxied by the gateway).
+router.use("/internal", require("./internalPlatformAuth.routes"));
+// PDP P3 (O6 / N3): organisation creditor profile for server-side document generation - outside /api too.
+router.use("/internal", require("./internalTenantCreditorProfile.routes"));
+
+// Phase B / Z2: DEV-only platform authorization probe (PLATFORM_AUTHZ_PROBE=on at boot; absent otherwise).
+// Its middleware is per-route, so it changes nothing for any other request.
+{
+  const platformProbe = require("./platformProbe.routes");
+  if (platformProbe.probeEnabled()) router.use("/api", platformProbe.router);
+}
 
 // =====================================================
 // Standard authenticated APIs
 // =====================================================
 
+// Phase B / P1: platform provisioning control plane (platform:provisioning:admin only). Before the tenant
+// routers: its own authenticate is scoped to /api/platform/provisioning.
+router.use("/api", require("./provisioning.routes"));
+
 // Role management API routes (for ProjectShell-1 to consume)
 router.use("/api", require("./role.routes"));
+// P5 CRM user directory (directory:read; verified-token + CRM-caller guard, own tenant only).
+router.use("/api", require("./directory.routes"));
 
 // Tenant management API routes
 router.use("/api", require("./tenant.routes"));

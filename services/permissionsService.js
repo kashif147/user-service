@@ -9,6 +9,8 @@
 const Permission = require("../models/permission.model");
 const Role = require("../models/role.model");
 const cache = require("./cacheService");
+const { TENANT_ADMIN_PERMISSION } = require("../constants/tenantAdminPermission");
+const { tenantPermissionGranted } = require("../constants/permissionClassification");
 
 class PermissionsService {
   constructor() {
@@ -22,30 +24,40 @@ class PermissionsService {
    * @returns {Promise<Array>} Array of permission objects
    */
   async getAllPermissions() {
+    // P5: a cache-layer failure (Redis down / timeout) is a cache MISS, never a reason to serve the in-code
+    // fallback list - under audience enforcement the fallback means "catalogue unavailable" (deny), so routing
+    // a cache error to it would turn a cache outage into a PDP outage.
+    let cached = null;
     try {
-      // Try to get from cache first
-      const cached = await cache.get(this.permissionsCacheKey);
-      if (cached) {
-        console.log("Permissions loaded from cache");
-        return cached;
-      }
+      cached = await cache.get(this.permissionsCacheKey);
+    } catch (error) {
+      console.warn("Permissions cache read failed; loading from database:", error && error.message);
+    }
+    if (cached) {
+      console.log("Permissions loaded from cache");
+      return cached;
+    }
 
+    let permissions;
+    try {
       // Load from database
       console.log("Loading permissions from database...");
-      const permissions = await Permission.find({ isActive: true })
-        .select("code name resource action level category")
+      permissions = await Permission.find({ isActive: true })
+        .select("code name resource action level category audience")
         .lean();
-
-      // Cache the result
-      await cache.set(this.permissionsCacheKey, permissions, this.cacheTimeout);
-
-      console.log(`Permissions loaded: ${permissions.length} permissions`);
-      return permissions;
     } catch (error) {
       console.error("Error loading permissions:", error);
-      // Return fallback permissions on error
+      // Return fallback permissions on error (tagged source:"fallback"; never cached)
       return this.getFallbackPermissions();
     }
+
+    try {
+      await cache.set(this.permissionsCacheKey, permissions, this.cacheTimeout);
+    } catch (error) {
+      console.warn("Permissions cache write failed (served from database):", error && error.message);
+    }
+    console.log(`Permissions loaded: ${permissions.length} permissions`);
+    return permissions;
   }
 
   /**
@@ -86,9 +98,17 @@ class PermissionsService {
    * @param {string} roleCode - Role code
    * @returns {Promise<Array>} Array of permission codes for the role
    */
-  async getRolePermissions(roleCode) {
+  async getRolePermissions(roleCode, tenantId) {
+    // Phase A / A9: role codes are only unique within a tenant — key and query by the trusted tenant;
+    // without one, fail closed (never another tenant's role with the same code).
+    const tid = tenantId == null ? "" : String(tenantId).trim();
+    if (!tid || ["default", "unknown", "system"].includes(tid.toLowerCase())) {
+      const err = new Error("Role permissions require a trusted tenant");
+      err.code = "TENANT_REQUIRED";
+      throw err;
+    }
     try {
-      const cacheKey = `${this.rolePermissionsCacheKey}:${roleCode}`;
+      const cacheKey = `${this.rolePermissionsCacheKey}:${tid}:${roleCode}`;
 
       // Try to get from cache first
       const cached = await cache.get(cacheKey);
@@ -97,7 +117,7 @@ class PermissionsService {
       }
 
       // Load from database
-      const role = await Role.findOne({ code: roleCode, isActive: true })
+      const role = await Role.findOne({ tenantId: tid, code: roleCode, isActive: true })
         .select("permissions")
         .lean();
 
@@ -118,7 +138,7 @@ class PermissionsService {
    * @param {Array} userRoles - Array of user roles
    * @returns {Promise<Array>} Array of unique permission codes
    */
-  async getEffectivePermissions(userRoles) {
+  async getEffectivePermissions(userRoles, tenantId) {
     if (!userRoles || !Array.isArray(userRoles)) return [];
 
     try {
@@ -126,7 +146,8 @@ class PermissionsService {
 
       for (const role of userRoles) {
         const rolePermissions = await this.getRolePermissions(
-          role.code || role
+          role.code || role,
+          tenantId
         );
         rolePermissions.forEach((perm) => allPermissions.add(perm));
       }
@@ -144,15 +165,10 @@ class PermissionsService {
    * @param {string} permissionCode - Permission code to check
    * @returns {Promise<boolean>} True if user has permission
    */
-  async hasPermission(userRoles, permissionCode) {
-    const effectivePermissions = await this.getEffectivePermissions(userRoles);
-
-    // Check for wildcard permission
-    if (effectivePermissions.includes("*")) {
-      return true;
-    }
-
-    return effectivePermissions.includes(permissionCode);
+  async hasPermission(userRoles, permissionCode, tenantId) {
+    const effectivePermissions = await this.getEffectivePermissions(userRoles, tenantId);
+    // Phase B / Z3: tenant evaluation - exact or "*", never a platform code.
+    return tenantPermissionGranted(effectivePermissions, permissionCode);
   }
 
   /**
@@ -161,15 +177,13 @@ class PermissionsService {
    * @param {Array} permissionCodes - Array of permission codes to check
    * @returns {Promise<boolean>} True if user has any of the permissions
    */
-  async hasAnyPermission(userRoles, permissionCodes) {
-    const effectivePermissions = await this.getEffectivePermissions(userRoles);
-
-    // Check for wildcard permission
-    if (effectivePermissions.includes("*")) {
-      return true;
-    }
-
-    return permissionCodes.some((code) => effectivePermissions.includes(code));
+  async hasAnyPermission(userRoles, permissionCodes, tenantId) {
+    const effectivePermissions = await this.getEffectivePermissions(userRoles, tenantId);
+    // Phase B / Z3: tenant evaluation - exact or "*", never a platform code.
+    return (
+      permissionCodes.some((code) => tenantPermissionGranted(effectivePermissions, code)) ||
+      (permissionCodes.length === 0 && effectivePermissions.includes("*")) // unchanged: "*" with nothing requested
+    );
   }
 
   /**
@@ -178,15 +192,10 @@ class PermissionsService {
    * @param {Array} permissionCodes - Array of permission codes to check
    * @returns {Promise<boolean>} True if user has all permissions
    */
-  async hasAllPermissions(userRoles, permissionCodes) {
-    const effectivePermissions = await this.getEffectivePermissions(userRoles);
-
-    // Check for wildcard permission
-    if (effectivePermissions.includes("*")) {
-      return true;
-    }
-
-    return permissionCodes.every((code) => effectivePermissions.includes(code));
+  async hasAllPermissions(userRoles, permissionCodes, tenantId) {
+    const effectivePermissions = await this.getEffectivePermissions(userRoles, tenantId);
+    // Phase B / Z3: tenant evaluation - exact or "*", never a platform code.
+    return permissionCodes.every((code) => tenantPermissionGranted(effectivePermissions, code));
   }
 
   /**
@@ -246,6 +255,17 @@ class PermissionsService {
   }
 
   /**
+   * P5: clear ONE tenant's role-permission entries (role_permissions:<tenant>:*) - no global flush.
+   */
+  async clearTenantRoleCache(tenantId) {
+    const tid = tenantId == null ? "" : String(tenantId).trim();
+    if (!tid) return 0;
+    const keys = await cache.keys(`${this.rolePermissionsCacheKey}:${tid}:*`);
+    if (keys.length > 0) await cache.del(...keys);
+    return keys.length;
+  }
+
+  /**
    * Refresh permissions cache
    */
   async refreshCache() {
@@ -258,6 +278,12 @@ class PermissionsService {
    * @returns {Array} Fallback permissions array
    */
   getFallbackPermissions() {
+    // P5: every fallback row is tagged so the PDP can tell "catalogue unavailable" from catalogue data; under
+    // PDP_AUDIENCE_MODE=enforce a fallback catalogue denies (CATALOGUE_UNAVAILABLE) and never restores access.
+    return this.fallbackPermissionDefinitions().map((p) => ({ ...p, source: "fallback" }));
+  }
+
+  fallbackPermissionDefinitions() {
     return [
       // User permissions
       {
@@ -335,6 +361,15 @@ class PermissionsService {
         action: "delete",
         level: 100,
         category: "TENANT",
+      },
+      // tenant:admin - the canonical definition (same fields as the other fallback entries)
+      {
+        code: TENANT_ADMIN_PERMISSION.code,
+        name: TENANT_ADMIN_PERMISSION.name,
+        resource: TENANT_ADMIN_PERMISSION.resource,
+        action: TENANT_ADMIN_PERMISSION.action,
+        level: TENANT_ADMIN_PERMISSION.level,
+        category: TENANT_ADMIN_PERMISSION.category,
       },
 
       // Lookup permissions

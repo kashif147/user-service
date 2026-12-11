@@ -13,6 +13,7 @@ const {
   resolveApplicationTenant,
   resolveTenantScopedUser,
   IdentityTenantError,
+  isPlaceholderMicrosoftId,
 } = require("../helpers/identityTenantResolution");
 const { AppError } = require("../errors/AppError");
 const {
@@ -25,6 +26,7 @@ const {
   isOrganisationConfigError,
 } = require("../helpers/connectionAuthConfig");
 const { loadLoginConnection, LoginTenantError, ENTRA } = require("../helpers/loginTenantContext");
+const { assertConnectionDirectoryClaim } = require("../helpers/directoryClaimGate");
 const { microsoftErrorFields, isMicrosoftTokenError } = require("../helpers/microsoftErrorLog");
 
 // Public message for a CRM user without any active role in the organisation.
@@ -41,6 +43,32 @@ async function assertCrmSignInAllowed(user, tenantId) {
     console.warn("Azure AD login denied:", { reason: "NO_ACTIVE_ROLE", userId: String(user._id), tenantId });
     throw AppError.forbidden(NO_ORGANISATION_ACCESS);
   }
+}
+
+// CRM sign-in operates only on CRM users, and a stored (non-placeholder) Microsoft id is never
+// re-bound: an email match carrying a different oid, or a non-CRM record, is refused with the
+// standard denial before any write. Checked on both CRM paths, with and without an organisation code.
+function assertCrmIdentityBinding(user, incomingMicrosoftId, tenantId) {
+  let reason = null;
+  if (user.userType !== "CRM") reason = "USER_TYPE_MISMATCH";
+  else if (!isPlaceholderMicrosoftId(user.userMicrosoftId) && user.userMicrosoftId !== incomingMicrosoftId) {
+    reason = "MICROSOFT_ID_MISMATCH";
+  }
+  if (reason) {
+    console.warn("Azure AD login denied:", { reason, userId: String(user._id), tenantId });
+    throw AppError.forbidden("CRM sign-in is not available for this account");
+  }
+}
+
+// Atomic counterpart of assertCrmIdentityBinding for the update filter: the write applies only while
+// the record is still a CRM user whose stored Microsoft id is the one approved above (still unbound,
+// or the same oid), so a concurrent link or re-bind after the check cannot be overwritten.
+function crmIdentityUnchanged(user) {
+  const stored = user.userMicrosoftId;
+  return {
+    userType: "CRM",
+    userMicrosoftId: isPlaceholderMicrosoftId(stored) ? { $in: [null, "", ...(stored ? [stored] : [])] } : stored,
+  };
 }
 
 const GRAPH_ME_ENDPOINT = "https://graph.microsoft.com/v1.0/me";
@@ -243,6 +271,27 @@ class AzureADHandler {
       microsoftDirectoryId: extractedDirectoryId,
     };
 
+    // Phase B / Z1: the verified identity for the platform-claim decision (services/platformClaimService.js).
+    // Strictly oid (no sub fallback). Non-enumerable, so spreading the profile into the user record
+    // never copies it.
+    Object.defineProperty(profile, "verifiedIdentity", {
+      value: Object.freeze({
+        issuer: payload.iss || null,
+        oid: payload.oid || null,
+        tid: payload.tid || null,
+        amr: Array.isArray(payload.amr) ? [...payload.amr] : null,
+      }),
+      enumerable: false,
+    });
+
+    // Optional `login_hint` claim (enabled under the app registration's token configuration).
+    // Opaque; only used to build Microsoft's `logout_hint` so sign-out skips the account picker.
+    // Non-enumerable for the same reason as above: never persisted on the user record.
+    Object.defineProperty(profile, "loginHint", {
+      value: typeof payload.login_hint === "string" ? payload.login_hint : null,
+      enumerable: false,
+    });
+
     return profile;
   }
 
@@ -266,7 +315,7 @@ class AzureADHandler {
 
   /**
    * @param {object} profile  verified token claims (+ Graph profile)
-   * @param {object} tokens
+   * @param {object} tokens  Microsoft token response - NOT persisted for CRM users (nulls are stored)
    * @param {{tenantId: string, connectionId: string}|null} [loginContext]  the tenant the sign-in
    *   was started for, restored server-side from the OAuth state. When present the user is found or
    *   created ONLY in that tenant; when absent the directory-wide fallback applies.
@@ -275,6 +324,7 @@ class AzureADHandler {
     const email = profile.userEmail;
     // Set only by the tenant resolution below; any tenantId on the profile is ignored.
     let tenantId = null;
+    let identityProfile = {}; // the profile without any tenant field (also used by the E11000 retry)
     try {
       // decodeIdToken validated the trusted Entra directory; the APPLICATION tenant is resolved
       // below from the login context or the ProjectShell user record
@@ -288,7 +338,7 @@ class AzureADHandler {
 
       if (!email) throw new Error("Email not found in Azure AD token");
 
-      const identityProfile = { ...profile };
+      identityProfile = { ...profile };
       delete identityProfile.tenantId;
       const updateData = {
         ...identityProfile,
@@ -298,7 +348,10 @@ class AzureADHandler {
         userAuthProvider: "azure-ad",
         userType: "CRM",
         userLastLogin: new Date(),
-        tokens: buildUserTokensSubdocument(tokens),
+        // CRM users keep NO Microsoft OAuth credentials: the ID / access tokens are used only within
+        // this request, and any token material stored by an earlier login is cleared (nulls). The
+        // Entra identity linkage (userMicrosoftId, issuer) is kept.
+        tokens: buildUserTokensSubdocument(null),
         updatedAt: new Date(),
       };
 
@@ -332,13 +385,16 @@ class AzureADHandler {
         throw err;
       }
       tenantId = resolution.tenantId;
-      updateData.tenantId = tenantId;
+      // Phase B / Z7: ownership is never written at sign-in. An existing user is updated only inside the
+      // resolved tenant (tenantId in the write filter); a new user is created owned by it (the upsert
+      // filter's tenantId). updateData carries no tenantId, so no login can move a user between tenants.
       const existingUser = resolution.existingUser;
 
       // Access checks for an existing user, before any write, role processing or token:
       // deactivated -> refused (as the portal); no active role in this organisation -> refused
       // (zero roles is an intentional state, never repaired at sign-in).
       if (existingUser) {
+        assertCrmIdentityBinding(existingUser, profile.userMicrosoftId, tenantId);
         await assertCrmSignInAllowed(existingUser, tenantId);
       }
 
@@ -374,10 +430,10 @@ class AzureADHandler {
       // (re-checked atomically, never upserted); a new user is inserted keyed by the Entra oid.
       const user = await User.findOneAndUpdate(
         existingUser
-          ? { _id: existingUser._id, isActive: { $ne: false } }
+          ? { _id: existingUser._id, tenantId, isActive: { $ne: false }, ...crmIdentityUnchanged(existingUser) }
           : { tenantId, userMicrosoftId: profile.userMicrosoftId },
         {
-          $set: updateData, // This includes the new tenantId (Tenant._id)
+          $set: updateData, // never tenantId (Z7): the owner comes from the filter
           $setOnInsert: {
             createdAt: new Date(),
             ...(jitRoleId ? { roles: [jitRoleId] } : {}),
@@ -421,18 +477,23 @@ class AzureADHandler {
             ? { tenantId, userMicrosoftId: profile.userMicrosoftId }
             : { userEmail: email, tenantId: tenantId }
         );
-        // Only adopt the concurrently-created record of the SAME identity: an email collision with
-        // a different oid is a conflict, not a login. It passes the same access checks.
-        if (user && (!loginContext || user.userMicrosoftId === profile.userMicrosoftId)) {
+        // Only adopt the concurrently-created record of the SAME identity (a CRM user already bound
+        // to this oid; never linked or re-bound here): anything else is a conflict, not a login.
+        // It passes the same access checks.
+        if (user) {
+          if (user.userType !== "CRM" || user.userMicrosoftId !== profile.userMicrosoftId) {
+            assertCrmIdentityBinding(user, profile.userMicrosoftId, tenantId);
+            console.warn("Azure AD login denied:", { reason: "MICROSOFT_ID_UNBOUND_ON_RETRY", userId: String(user._id), tenantId });
+            throw AppError.forbidden("CRM sign-in is not available for this account");
+          }
           await assertCrmSignInAllowed(user, tenantId);
           // Update the user with latest data
           Object.assign(user, {
-            ...profile,
+            ...identityProfile, // never a tenantId (Z7: ownership is not written at sign-in)
             userAuthProvider: "azure-ad",
             userType: "CRM",
             userLastLogin: new Date(),
-            tenantId: tenantId,
-            tokens: buildUserTokensSubdocument(tokens),
+            tokens: buildUserTokensSubdocument(null), // no Microsoft OAuth credentials (see above)
           });
           await user.save();
           return user;
@@ -447,7 +508,8 @@ class AzureADHandler {
    * connection named by the server-side state, reloaded and still an active Entra connection of
    * that organisation, then resolved (its directory + the server-side app registration). Without a
    * login context (legacy no-code login): the CRM app's home directory. A connection that is gone,
-   * inactive or not enabled refuses the sign-in (403); missing Entra configuration propagates
+   * inactive, not enabled or (multi-directory mode) without a verified directory claim refuses the
+   * sign-in (403); missing Entra configuration propagates
    * (EntraConfigError -> 500 in the controller).
    */
   static async resolveAuthConfig(loginContext) {
@@ -456,7 +518,11 @@ class AzureADHandler {
     }
     try {
       const connection = await loadLoginConnection(loginContext);
-      return resolveConnectionAuthConfig(connection);
+      const config = resolveConnectionAuthConfig(connection);
+      // Multi-directory mode: re-checked here, so a claim removed, revoked or no longer matching
+      // since the login started refuses the callback before any token request.
+      await assertConnectionDirectoryClaim({ tenantId: loginContext.tenantId, connection });
+      return config;
     } catch (err) {
       if (err instanceof LoginTenantError || isOrganisationConfigError(err)) {
         console.warn("Azure AD login denied:", { reason: err.code, tenantId: String(loginContext.tenantId) });
@@ -521,7 +587,7 @@ class AzureADHandler {
       console.log(`CRM sign-in complete: user ${user._id}, tenant ${user.tenantId}`);
 
       console.log("=== Azure AD Handler: Authentication Completed ===");
-      return { user, tokens };
+      return { user, tokens, verifiedIdentity: baseProfile.verifiedIdentity || null, loginHint: baseProfile.loginHint || null };
     } catch (error) {
       console.error("=== Azure AD Handler Error ===");
       if (isMicrosoftTokenError(error)) {

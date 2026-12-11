@@ -19,7 +19,7 @@ const { validateGatewayRequest } = gatewaySecurity;
  * refresh/revoke) or the internal service-to-service routers (verify-ms-token,
  * tenant-lifecycle, internal-role-access), which do not establish a trusted tenant.
  */
-const tenantContextWarn = tenantContextMiddleware({ mode: "warn" });
+const tenantContextWarn = tenantContextMiddleware();
 
 /**
  * Phase 1B — local ProjectShell token verifier for the NON-gateway paths.
@@ -497,33 +497,14 @@ const requireTenantPathAccess = (paramName) => {
     };
 
     if (!trusted) return deny("MISSING_TRUSTED_TENANT");
-    if (hasRole(req.ctx.roles, "SU")) return next();
+    // Phase A / A16 SU closure (TEMPORARY until Phase B): today's SU is a legacy role cloned into every tenant,
+    // so it cannot be told apart from a genuine platform SU. It is tenant-scoped like everyone else:
+    // no role (SU included) and no permission ("*" included) may reach another tenant through the path.
+    // Cross-tenant platform administration uses reviewed scripts until Phase B adds an explicit
+    // platform-SU authorization model.
     if (!requested || requested !== trusted) return deny("TENANT_PATH_MISMATCH");
     return next();
   };
-};
-
-/**
- * Phase 1C-2B: platform-level actions (e.g. creating a tenant) are SU-only, decided from the
- * trusted authenticated roles in req.ctx — never from body/query/header values and not solely from
- * permission assignments in the database. 403 otherwise.
- */
-const requireSuperUser = (req, res, next) => {
-  if (req.ctx?.tenantId && hasRole(req.ctx.roles, "SU")) return next();
-  const authError = AppError.forbidden("Super user required", { authError: true, superUserRequired: true });
-  console.warn("[AUTH] requireSuperUser denied", {
-    path: req.originalUrl,
-    correlationId: req.correlationId || req.headers?.["x-correlation-id"] || null,
-  });
-  return res.status(authError.status).json({
-    error: {
-      message: authError.message,
-      code: authError.code,
-      status: authError.status,
-      authError: authError.authError,
-      superUserRequired: authError.superUserRequired,
-    },
-  });
 };
 
 /**
@@ -552,12 +533,13 @@ module.exports = {
 
   // Phase 1C-2B: per-route guard — named path tenant must equal the trusted tenant (SU exempt).
   requireTenantPathAccess,
-  requireSuperUser,
+
+  // Phase B / Z2: the platform authorization evaluator re-verifies the forwarded Bearer with this.
+  verifyProjectShellToken,
 
   // Utility functions (for backward compatibility, but prefer policy-middleware)
   hasRole,
   hasAnyRole,
-  isSuperUser: roleHierarchyService.isSuperUser,
   isAssistantSuperUser: roleHierarchyService.isAssistantSuperUser,
   isSystemAdmin: roleHierarchyService.isSystemAdmin,
   getUserRoleLevel: roleHierarchyService.getHighestRoleLevel,

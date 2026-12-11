@@ -5,26 +5,33 @@
  *
  *   resolveConnectionAuthConfig(connection, providerContext) -> frozen config
  *
- * - The DIRECTORY comes from the connection (connection.directoryId). The APPLICATION (client id,
- *   redirect URI, scopes, client secret) comes from the server-side registry
- *   (helpers/authAppRegistry.js), never from the request and never from MongoDB: the connection's
- *   explicit `appRef` when it has one (it must be registered for the connection's provider), else
- *   the provider's compatibility default (crm-entra / portal-b2c), whose use is logged (ids only).
- * - issuer, JWKS URI and endpoints are DERIVED from the directory. The stored `issuerUrl` and
- *   `audience` fields are not read: existing data holds placeholder values there.
+ * - The DIRECTORY comes from the connection (connection.directoryId = Microsoft Directory (tenant)
+ *   ID). The APPLICATION is fixed per provider and comes from server configuration
+ *   (helpers/authAppRegistry.js), never from the request and never from MongoDB: Entra -> the
+ *   shared CRM app (entraCrm), Azure B2C -> the legacy shared B2C app. Organisations share the
+ *   Application (client) ID and are distinguished by directory only. Stored legacy fields
+ *   (`appRef`, `directoryOwnership`, `issuerUrl`, `audience`) are never read here.
+ * - issuer, JWKS URI and endpoints are DERIVED from the directory.
  * - The client secret is non-enumerable on the result (it never serialises or logs).
  *
- * Entra (CRM), Phase 3A compatibility mode: the CRM app registration is single-directory, so a
- * connection is usable only when its directoryId equals that app's home directory
- * (AZURE_AD_TENANT_ID). Any other directory fails closed (DIRECTORY_NOT_ENABLED) before an
- * authorize URL, token request or user lookup. Multi-directory sign-in lifts this assertion; the
- * flows already take the directory from the connection.
+ * Entra (CRM) directories:
+ *  - Single-directory compatibility mode (default): a connection is usable only when its
+ *    directoryId equals the CRM app's home directory (AZURE_AD_TENANT_ID). Any other directory
+ *    fails closed (DIRECTORY_NOT_ENABLED) before an authorize URL, token request or user lookup.
+ *  - Multi-directory mode (Stage 5a, ENTRA_CRM_MULTI_DIRECTORY exactly "true"): only that
+ *    assertion is lifted, and only for a SELECTED organisation connection - its directory becomes
+ *    authoritative. Every other check stays, the token's tid must still equal it, and the
+ *    application is still the one shared CRM app. The connection must also hold a verified
+ *    directory claim (Stage 5b, helpers/directoryClaimGate.js: checked by the callers at login
+ *    start and again at the callback; DIRECTORY_NOT_CLAIMED otherwise).
+ *  - Always refused: anything that is not a directory GUID (common / organizations / consumers)
+ *    and the Microsoft personal-account (consumer) directory.
  *
  * Without a connection (`connection` null) only the legacy entry points remain:
  *  - Entra: the CRM sign-in without an organisation code (and logout). The server cannot know which
- *    customer directory to use, so it uses the app's home directory; that path is existing-users
- *    only and cannot support several directories - it is to be retired or redesigned with
- *    multi-directory sign-in.
+ *    customer directory to use, so it uses the app's home directory - also in multi-directory
+ *    mode, where it never becomes a generic entry point; that path is existing-users only and is
+ *    to be retired or redesigned.
  *  - Azure B2C: the shared ProjectShell B2C directory and app (legacy compatibility, not the target).
  *    The portal does not select an organisation before sign-in, so no connection is involved;
  *    `providerContext.policy` picks the user flow. Per-organisation member identity (B2C or
@@ -35,29 +42,15 @@ const {
   ENTRA,
   B2C,
   AuthConfigError,
-  DEFAULT_APP_REF,
-  getAuthApp,
+  getEntraCrmApp,
+  getLegacySharedB2CApp,
 } = require("./authAppRegistry");
-
-/**
- * The registered application of `connection` (explicit appRef, else the compatibility default for
- * `connectionType`). A default is logged with ids only, so the remaining implicit connections can
- * be found before appRef becomes required.
- */
-function connectionApp(connection, connectionType) {
-  if (connection?.appRef) return getAuthApp(connection.appRef, connectionType);
-  const appRef = DEFAULT_APP_REF[connectionType];
-  if (connection) {
-    console.log("Authentication connection uses the compatibility application:", {
-      connectionId: connection._id ? String(connection._id) : null,
-      appRef,
-    });
-  }
-  return getAuthApp(appRef, connectionType);
-}
 
 const ENTRA_AUTHORITY_HOST = "login.microsoftonline.com";
 const DIRECTORY_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Microsoft personal accounts (MSA) sign in through this fixed directory; it is never an
+// organisation's directory.
+const CONSUMER_DIRECTORY_ID = "9188040d-6c67-4c5b-b112-36a304b66dad";
 const B2C_TENANT_NAME = /^[a-z0-9-]{1,64}$/;
 const B2C_POLICY = /^[a-zA-Z0-9._-]{1,128}$/;
 
@@ -67,7 +60,7 @@ function withSecret(values, secret) {
 }
 
 function resolveEntra(connection) {
-  const app = connectionApp(connection, ENTRA);
+  const app = getEntraCrmApp();
   let directoryId;
   let mode;
   if (connection) {
@@ -83,8 +76,13 @@ function resolveEntra(connection) {
   if (typeof directoryId !== "string" || !DIRECTORY_GUID.test(directoryId)) {
     throw new AuthConfigError("INVALID_DIRECTORY", "Authentication connection has no valid directory");
   }
-  // Phase 3A compatibility assertion (see header).
-  if (directoryId !== app.compatibilityDirectoryId) {
+  if (directoryId.toLowerCase() === CONSUMER_DIRECTORY_ID) {
+    throw new AuthConfigError("INVALID_DIRECTORY", "Personal Microsoft account directory is not supported");
+  }
+  // Home-directory compatibility assertion (see header): lifted only for a selected organisation
+  // connection in multi-directory mode, never for the no-code path.
+  const directoryAuthoritative = mode === "connection" && app.multiDirectory === true;
+  if (!directoryAuthoritative && directoryId !== app.compatibilityDirectoryId) {
     throw new AuthConfigError("DIRECTORY_NOT_ENABLED", "Authentication connection directory is not enabled");
   }
   const base = `https://${ENTRA_AUTHORITY_HOST}/${directoryId}`;
@@ -95,7 +93,7 @@ function resolveEntra(connection) {
       mode,
       connectionId: connection?._id ? String(connection._id) : null,
       directoryId,
-      appRef: app.appRef,
+      application: app.application,
       clientId: app.clientId,
       audience: app.clientId,
       redirectUri: app.redirectUri,
@@ -111,8 +109,8 @@ function resolveEntra(connection) {
   );
 }
 
-function resolveB2C(connection, providerContext) {
-  const app = connectionApp(connection, B2C);
+function resolveB2C(_connection, providerContext) {
+  const app = getLegacySharedB2CApp();
   const { tenantName, directoryId } = app.sharedDirectory;
   if (!B2C_TENANT_NAME.test(tenantName)) {
     throw new AuthConfigError("INVALID_DIRECTORY", "Azure B2C tenant name is not valid");
@@ -132,7 +130,7 @@ function resolveB2C(connection, providerContext) {
       directoryId,
       tenantName,
       policy: policy || null,
-      appRef: app.appRef,
+      application: app.application,
       clientId: app.clientId,
       audience: app.clientId,
       redirectUri: app.redirectUri,
@@ -171,13 +169,55 @@ const ORGANISATION_CONFIG_CODES = new Set([
   "CONNECTION_INACTIVE",
   "INVALID_DIRECTORY",
   "DIRECTORY_NOT_ENABLED",
-  "UNKNOWN_APP_REF",
+  "DIRECTORY_NOT_CLAIMED",
   "UNSUPPORTED_PROVIDER",
 ]);
 const isOrganisationConfigError = (e) => e instanceof AuthConfigError && ORGANISATION_CONFIG_CODES.has(e.code);
 
+// Stage 5c "Connect Microsoft Entra": the directory being connected is not trusted yet, so the
+// sign-in uses the `organizations` authority (work/school accounts only; `common` would also admit
+// personal accounts). The verified token's tid then names the directory (helpers/entraConnect.js).
+const CONNECT_AUTHORITY = "organizations";
+// openid profile email only: no offline_access, so Connect never receives a refresh token.
+const CONNECT_SCOPES = "openid profile email";
+
+/**
+ * Protocol configuration of a Connect sign-in: the one shared CRM application (same client id,
+ * credential and registered redirect URI as sign-in), `organizations` endpoints and keys. The
+ * redirect URI is the existing registered CRM redirect URI - temporary compatibility until the
+ * central ProjectShell callback; no customer-specific redirect URI exists and none comes from the
+ * browser.
+ * @returns {Readonly<object>}  `clientSecret` is non-enumerable
+ * @throws {import("./entraConfig").EntraConfigError}
+ */
+function resolveEntraConnectConfig() {
+  const app = getEntraCrmApp();
+  const base = `https://${ENTRA_AUTHORITY_HOST}/${CONNECT_AUTHORITY}`;
+  return withSecret(
+    {
+      provider: "entra",
+      connectionType: ENTRA,
+      mode: "entra-connect",
+      application: app.application,
+      clientId: app.clientId,
+      audience: app.clientId,
+      redirectUri: app.redirectUri,
+      scopes: CONNECT_SCOPES,
+      authorityHost: ENTRA_AUTHORITY_HOST,
+      // The issuer is per directory: https://login.microsoftonline.com/{tid}/v2.0, checked
+      // against the verified token's own tid.
+      issuerTemplate: `https://${ENTRA_AUTHORITY_HOST}/{tid}/v2.0`,
+      jwksUri: `${base}/discovery/v2.0/keys`,
+      authorizeEndpoint: `${base}/oauth2/v2.0/authorize`,
+      tokenEndpoint: `${base}/oauth2/v2.0/token`,
+    },
+    app.clientSecret
+  );
+}
+
 module.exports = {
   resolveConnectionAuthConfig,
+  resolveEntraConnectConfig,
   isOrganisationConfigError,
   AuthConfigError,
   ENTRA_AUTHORITY_HOST,

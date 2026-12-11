@@ -50,6 +50,22 @@ async function initEventSystem() {
       "pricing.created.v1": "product.events",
       "pricing.updated.v1": "product.events",
       "pricing.deleted.v1": "product.events",
+      // Phase B / Z4-Z5: platform / system audit events (services/platformAuditService.js -> audit-service
+      // audit.platform.events -> platform_audit_logs) + the tenant lifecycle copy (-> audit.tenant.events)
+      "platform.claim.decision.v1": "user.events",
+      "platform.authz.decision.v1": "user.events",
+      "platform.tenant.created.v1": "user.events",
+      "platform.tenant.create.failed.v1": "user.events",
+      "platform.principal.changed.v1": "user.events",
+      "tenant.lifecycle.created.v1": "user.events",
+      // Phase B / Z6: cross-tenant tenant-administration outcome (-> platform_audit_logs) + approved tenant copy
+      "platform.tenant.admin.changed.v1": "user.events",
+      "tenant.lifecycle.changed.v1": "user.events",
+      // Phase B / P1: provisioning control plane (-> platform_audit_logs)
+      "platform.provisioning.run.changed.v1": "user.events",
+      "platform.provisioning.template.published.v1": "user.events",
+      // Phase B / P3 prerequisite: orchestrator step audit (system actor + verified target; audit-service #10)
+      "platform.provisioning.step.changed.v1": "user.events",
     });
     
     isInitialized = true;
@@ -219,6 +235,9 @@ async function setupConsumers() {
       MEMBERSHIP_DEMOTION_QUEUE
     );
 
+    // Phase B / P4: provisioning step results - bound only with PROVISIONING_RESULT_CONSUMER=on (default off)
+    await require("./provisioningResults").setupProvisioningResultConsumer(consumer);
+
     console.log("✅ All consumers set up successfully");
   } catch (error) {
     console.error("❌ Failed to set up consumers:", error.message);
@@ -258,6 +277,14 @@ const EVENT_TYPES = {
   PRICING_CREATED: "pricing.created.v1",
   PRICING_UPDATED: "pricing.updated.v1",
   PRICING_DELETED: "pricing.deleted.v1",
+  PLATFORM_CLAIM_DECISION: "platform.claim.decision.v1",
+  PLATFORM_AUTHZ_DECISION: "platform.authz.decision.v1",
+  PLATFORM_TENANT_CREATED: "platform.tenant.created.v1",
+  PLATFORM_TENANT_CREATE_FAILED: "platform.tenant.create.failed.v1",
+  PLATFORM_PRINCIPAL_CHANGED: "platform.principal.changed.v1",
+  TENANT_LIFECYCLE_CREATED: "tenant.lifecycle.created.v1",
+  PLATFORM_TENANT_ADMIN_CHANGED: "platform.tenant.admin.changed.v1",
+  TENANT_LIFECYCLE_CHANGED: "tenant.lifecycle.changed.v1",
 };
 
 module.exports = {

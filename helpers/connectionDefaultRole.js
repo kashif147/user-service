@@ -21,7 +21,7 @@ const mongoose = require("mongoose");
 const Role = require("../models/role.model");
 const Permission = require("../models/permission.model");
 const { isProtectedRole, isReservedPermission } = require("../handlers/role.handler");
-const { isRegisteredAppRef } = require("./authAppRegistry");
+const { roleClassMode, roleClassOf, logRoleClass } = require("./roleClass");
 
 const ENTRA = "Entra ID (Azure AD)";
 const B2C = "Azure B2C";
@@ -37,6 +37,10 @@ const OBJECT_ID_RE = /^[0-9a-fA-F]{24}$/;
 //    still sends them.
 //  - SERVER-MANAGED: set only by server flows (connect / test); never taken from a request body and
 //    always carried over from the stored connection when the connection is saved.
+//  - PRESERVED LEGACY (inert): appRef / directoryOwnership (Phase 3B) are not part of the approved
+//    connection model - the CRM application is fixed server configuration and directory ownership
+//    moves to directory claims. Never taken from a request body (a new connection never gets them);
+//    a stored connection keeps its values, matched by _id, until a controlled cleanup migration.
 const ADMIN_WRITABLE_CONNECTION_FIELDS = [
   "connectionType",
   "issuerUrl",
@@ -45,20 +49,21 @@ const ADMIN_WRITABLE_CONNECTION_FIELDS = [
   "isActive",
   "autoProvisionUsers",
   "defaultRoleId",
-  "appRef",
-  "directoryOwnership",
 ];
-const SERVER_MANAGED_CONNECTION_FIELDS = ["connectedAt", "connectedBy", "lastTestedAt", "lastTestResult"];
+const SERVER_MANAGED_CONNECTION_FIELDS = [
+  "connectedAt",
+  "connectedBy",
+  "lastTestedAt",
+  "lastTestResult",
+  "disconnectedAt",
+  "disconnectedBy",
+];
+const PRESERVED_LEGACY_CONNECTION_FIELDS = ["appRef", "directoryOwnership"];
+const STORED_ONLY_CONNECTION_FIELDS = [...SERVER_MANAGED_CONNECTION_FIELDS, ...PRESERVED_LEGACY_CONNECTION_FIELDS];
 const CONNECTION_FIELDS = ADMIN_WRITABLE_CONNECTION_FIELDS;
 
 const DIRECTORY_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISSUER_URL = /^https:\/\/login\.microsoftonline\.com\/[^\/]+\/v2\.0$/;
-// directoryOwnership values allowed per provider. Recorded only; cross-organisation directory
-// uniqueness (and its non-production exception) is not enforced yet.
-const DIRECTORY_OWNERSHIP = {
-  [ENTRA]: ["customer", "shared-nonprod"],
-  [B2C]: ["customer", "projectshell-shared"],
-};
 const isBlank = (v) => v === undefined || v === null || v === "";
 
 class ConnectionValidationError extends Error {
@@ -67,6 +72,19 @@ class ConnectionValidationError extends Error {
     this.name = "ConnectionValidationError";
     this.status = 400;
     this.code = "INVALID_AUTH_CONNECTION";
+  }
+}
+
+/**
+ * Activation of a disconnected Entra connection (Stage 5c-3): 409, not 400. A subclass so every
+ * existing ConnectionValidationError pass-through keeps carrying it to the controller.
+ */
+class ConnectionDisconnectedError extends ConnectionValidationError {
+  constructor() {
+    super("Reconnect Microsoft Entra before activating this connection.");
+    this.name = "ConnectionDisconnectedError";
+    this.status = 409;
+    this.code = "CONNECTION_DISCONNECTED";
   }
 }
 
@@ -102,13 +120,57 @@ async function canonicalRolePermissions(role) {
   return entries.map((e) => (OBJECT_ID_RE.test(e) ? byId.get(e) || null : toCanonical(e)));
 }
 
-/** Why `role` cannot be the default role of a connection of `connectionType` (null = eligible). */
-async function defaultRoleIneligibility(role, connectionType) {
+// Today's provider fit: the stored role category must equal the connection's user type.
+function categoryTypeIneligibility(role, connectionType) {
+  const category = ROLE_CATEGORY_BY_CONNECTION[connectionType];
+  return !category || role.category !== category ? "WRONG_TYPE" : null;
+}
+
+// P7 class restriction, applied only on top of today's rule (never widens it): an Entra default
+// must also be class CRM, a B2C default class PORTAL (helpers/roleClass.js; a standard role's class
+// comes from its code, a custom role's from its category, missing/unknown category -> refused).
+function classRestriction(role, connectionType) {
+  const { roleClass, problem } = roleClassOf(role);
+  if (problem) return problem;
+  const wanted = connectionType === B2C ? "PORTAL" : "CRM";
+  return roleClass === wanted ? null : "WRONG_TYPE";
+}
+
+/**
+ * Why `role` cannot be the default role of a connection of `connectionType` (null = eligible).
+ * Today's rule always decides first. ROLE_CLASS_MODE: off = today's rule only; shadow = today's
+ * result, and a role the class restriction would additionally refuse is logged (unless `quiet`);
+ * enforce = today's rule AND the class restriction. No role becomes eligible that is not eligible
+ * today: any expansion of eligible defaults is a separate decision.
+ */
+async function defaultRoleIneligibility(role, connectionType, { quiet = false } = {}) {
   if (!role) return "NOT_FOUND";
   if (role.isActive !== true) return "INACTIVE";
   if (isProtectedRole(role) || String(role.category || "").toUpperCase() === "SYSTEM") return "PROTECTED";
-  const category = ROLE_CATEGORY_BY_CONNECTION[connectionType];
-  if (!category || role.category !== category) return "WRONG_TYPE";
+  const todayReason =
+    categoryTypeIneligibility(role, connectionType) || (await commonDefaultRoleIneligibility(role, connectionType));
+  const mode = roleClassMode();
+  if (mode === "off" || todayReason) return todayReason;
+  const classReason = classRestriction(role, connectionType);
+  if (classReason && !quiet) {
+    logRoleClass(mode === "enforce" ? "role.class.enforce" : "role.class.shadow", {
+      path: "connection-default-role",
+      mode,
+      outcome: mode === "enforce" ? "default_role_refused" : "default_role_would_be_refused",
+      tenantId: role.tenantId,
+      connectionType,
+      roleCode: role.code == null ? null : String(role.code),
+      category: role.category ?? null,
+      roleClass: roleClassOf(role).roleClass,
+      classReason,
+    });
+  }
+  return mode === "enforce" ? classReason : null;
+}
+
+// Today's remaining checks after the provider fit: NON-MEMBER for B2C, verifiable and
+// non-reserved permissions.
+async function commonDefaultRoleIneligibility(role, connectionType) {
   if (connectionType === B2C && roleCode(role) !== PORTAL_DEFAULT_ROLE_CODE) return "NOT_PORTAL_DEFAULT";
   const perms = await canonicalRolePermissions(role);
   if (perms.some((p) => p === null)) return "UNVERIFIABLE_PERMISSION";
@@ -140,7 +202,7 @@ async function eligibleDefaultRoles(tenantId, connectionType) {
     .lean();
   const eligible = [];
   for (const role of roles) {
-    if (!(await defaultRoleIneligibility(role, connectionType))) {
+    if (!(await defaultRoleIneligibility(role, connectionType, { quiet: true }))) {
       eligible.push({ _id: String(role._id), code: role.code, name: role.name, category: role.category });
     }
   }
@@ -153,6 +215,8 @@ const DEFAULT_ROLE_MESSAGES = {
   INACTIVE: "Default role is inactive",
   PROTECTED: "Privileged or system roles cannot be a default role",
   WRONG_TYPE: "Default role does not match the connection's user type",
+  CATEGORY_MISSING: "Default role has no category, so its user type is unknown",
+  CATEGORY_UNKNOWN: "Default role has an unrecognised category, so its user type is unknown",
   NOT_PORTAL_DEFAULT: "Portal (Azure B2C) connections must use this organisation's NON-MEMBER role as the default role",
   UNVERIFIABLE_PERMISSION: "Default role has permissions that cannot be verified",
   RESERVED_PERMISSION: "Default role includes reserved system permissions",
@@ -160,24 +224,48 @@ const DEFAULT_ROLE_MESSAGES = {
 
 /**
  * Save-time rules for one connection (the merged, to-be-stored values) of organisation `tenantId`.
- * Throws ConnectionValidationError (-> 400).
+ * `connectionId` is the stored connection's id and `stored` the stored connection (both absent for
+ * a new connection). Throws
+ * ConnectionValidationError (-> 400).
+ *
+ * Multi-directory mode (Stage 5b): an ACTIVE Entra connection needs a verified directory claim for
+ * this organisation, directory and connection. A new connection therefore starts inactive and is
+ * activated once its claim is verified; changing the directory of an active connection is refused
+ * unless the new directory is claimed for it. Nothing here creates or verifies a claim.
+ *
+ * Disconnect (Stage 5c-3), independent of the multi-directory switch: once a directory has been
+ * disconnected by any organisation (a revoked normal claim for that directory - durable even when the
+ * connection record is deleted), no Entra connection of any organisation - the original, an edited
+ * one, a new / replacement one, or another organisation's - can be saved active for that directory
+ * until it has its own verified claim (Connect) - ConnectionDisconnectedError (-> 409). Directories
+ * without revoked history keep the existing behaviour.
  */
-async function assertConnectionWritable(tenantId, connection) {
+async function assertConnectionWritable(tenantId, connection, { connectionId, stored } = {}) {
   const { autoProvisionUsers, defaultRoleId, connectionType } = connection;
   if (connectionType === ENTRA && !DIRECTORY_GUID.test(String(connection.directoryId ?? "").trim())) {
     throw new ConnectionValidationError("Directory ID must be the Microsoft Entra tenant ID (a GUID)");
   }
+  if (connectionType === ENTRA && connection.isActive === true && tenantId) {
+    const { isActivationBlockedByDisconnect } = require("./directoryClaimService");
+    if (await isActivationBlockedByDisconnect({ tenantId, connectionId: connectionId ?? stored?._id, directoryId: connection.directoryId })) {
+      throw new ConnectionDisconnectedError();
+    }
+  }
+  if (connectionType === ENTRA && connection.isActive === true) {
+    const { assertConnectionDirectoryClaim } = require("./directoryClaimGate");
+    try {
+      await assertConnectionDirectoryClaim({ tenantId, connection, connectionId });
+    } catch (e) {
+      if (e && e.code === "DIRECTORY_NOT_CLAIMED") {
+        throw new ConnectionValidationError(
+          "This Microsoft Entra directory is not verified for this organisation; save the connection inactive until it is"
+        );
+      }
+      throw e;
+    }
+  }
   if (!isBlank(connection.issuerUrl) && !ISSUER_URL.test(connection.issuerUrl)) {
     throw new ConnectionValidationError("Issuer URL must be a valid Microsoft login URL");
-  }
-  if (!isBlank(connection.appRef) && !isRegisteredAppRef(connection.appRef, connectionType)) {
-    throw new ConnectionValidationError("Application (appRef) is not registered for this connection type");
-  }
-  if (
-    !isBlank(connection.directoryOwnership) &&
-    !(DIRECTORY_OWNERSHIP[connectionType] || []).includes(connection.directoryOwnership)
-  ) {
-    throw new ConnectionValidationError("Directory ownership is not valid for this connection type");
   }
   if (autoProvisionUsers !== undefined && typeof autoProvisionUsers !== "boolean") {
     throw new ConnectionValidationError("autoProvisionUsers must be true or false");
@@ -203,33 +291,90 @@ const pickConnectionFields = (input) => {
     if (input && Object.prototype.hasOwnProperty.call(input, f)) out[f] = input[f];
   }
   // An emptied selector clears the value.
-  for (const f of ["defaultRoleId", "appRef", "directoryOwnership"]) {
-    if (out[f] === "") out[f] = null;
-  }
+  if (out.defaultRoleId === "") out.defaultRoleId = null;
   return out;
 };
 
 const plain = (v) => (v?.toObject ? v.toObject() : v);
 
-/** The server-managed fields of a STORED connection (never of a request body). */
-const serverManagedFields = (stored) => {
+const storedFields = (stored, fields) => {
   const out = {};
   const s = plain(stored);
-  for (const f of SERVER_MANAGED_CONNECTION_FIELDS) {
+  for (const f of fields) {
     if (s && s[f] !== undefined && s[f] !== null) out[f] = s[f];
   }
   return out;
 };
+/** The server-managed fields of a STORED connection (never of a request body). */
+const serverManagedFields = (stored) => storedFields(stored, SERVER_MANAGED_CONNECTION_FIELDS);
+/** Server-managed + preserved legacy fields of a STORED connection (never of a request body). */
+const storedOnlyFields = (stored) => storedFields(stored, STORED_ONLY_CONNECTION_FIELDS);
+
+// --- Connection identity: provider + directory ---------------------------------------------------
+// Within one organisation, among ACTIVE connections (isActive unset counts as active, the schema
+// default): at most one Microsoft Entra connection (sign-in requires exactly one), and no two
+// connections of the same provider for the same directory (directory ids compared
+// case-insensitively). Cross-organisation directory uniqueness is a later stage (directory claims).
+const normDirectory = (v) => String(v ?? "").trim().toLowerCase();
+const isActiveConnection = (c) => c?.isActive !== false;
+const identityConflicts = (entries) => {
+  const active = entries.filter((e) => isActiveConnection(e.c));
+  const out = [];
+  const entra = active.filter((e) => e.c.connectionType === ENTRA);
+  if (entra.length > 1) out.push({ rule: "MULTIPLE_ACTIVE_ENTRA", ids: entra.map((e) => e.id) });
+  const byKey = new Map();
+  for (const e of active) {
+    const key = `${e.c.connectionType}|${normDirectory(e.c.directoryId)}`;
+    byKey.set(key, [...(byKey.get(key) || []), e.id]);
+  }
+  for (const ids of byKey.values()) if (ids.length > 1) out.push({ rule: "DUPLICATE_DIRECTORY", ids });
+  return out;
+};
+const IDENTITY_MESSAGES = {
+  MULTIPLE_ACTIVE_ENTRA: "An organisation can have only one active Microsoft Entra connection",
+  DUPLICATE_DIRECTORY: "Authentication connection with this Directory ID already exists",
+};
+const sameIds = (a, b) => a.length === b.length && [...a].sort().join() === [...b].sort().join();
+const sameIdentity = (a, b) =>
+  a.connectionType === b.connectionType &&
+  normDirectory(a.directoryId) === normDirectory(b.directoryId) &&
+  isActiveConnection(a) === isActiveConnection(b);
+
+/**
+ * Identity rules for the FINAL proposed connection list of an organisation (`proposed`, stored
+ * connections keep their _id), compared with what is stored. A conflict is refused unless it is
+ * grandfathered: it already existed in the stored list between the same connections and none of
+ * them changed provider, directory or active state (an unrelated save never fails on an old
+ * conflict; a new connection or an edit that creates or touches a conflict does).
+ * Throws ConnectionValidationError.
+ */
+function assertConnectionIdentity(proposed, stored = []) {
+  const idOf = (c, i) => (c && c._id != null ? String(c._id) : `new:${i}`);
+  const storedPlain = (stored || []).map(plain);
+  const storedById = new Map(storedPlain.map((c) => [String(c._id), c]));
+  const proposedEntries = (proposed || []).map((c, i) => ({ id: idOf(plain(c), i), c: plain(c) }));
+  const before = identityConflicts(storedPlain.map((c) => ({ id: String(c._id), c })));
+  for (const conflict of identityConflicts(proposedEntries)) {
+    const grandfathered =
+      before.some((b) => b.rule === conflict.rule && sameIds(b.ids, conflict.ids)) &&
+      conflict.ids.every((id) => {
+        const was = storedById.get(id);
+        const now = proposedEntries.find((e) => e.id === id)?.c;
+        return was && now && sameIdentity(was, now);
+      });
+    if (!grandfathered) throw new ConnectionValidationError(IDENTITY_MESSAGES[conflict.rule]);
+  }
+}
 const sameValue = (a, b) => String(a ?? "") === String(b ?? "");
 
 /**
  * Full authenticationConnections array from a tenant create/update body -> the array to store.
  * A connection is matched to a stored one by _id (anything else is new). From the body only
  * admin-writable fields are taken; an admin-writable field the body does not send keeps its stored
- * value (an older client that does not know appRef never erases it), and the server-managed fields
- * are always carried over from the stored connection. New or changed connections must pass
- * assertConnectionWritable; unchanged stored ones are kept as they are (grandfathered).
- * Throws ConnectionValidationError.
+ * value, and the server-managed and preserved legacy fields are always carried over from the stored
+ * connection (never from the body). New or changed connections must pass assertConnectionWritable;
+ * unchanged stored ones are kept as they are (grandfathered). The final list must pass
+ * assertConnectionIdentity. Throws ConnectionValidationError.
  */
 async function prepareConnectionsForWrite(tenantId, incoming, stored = []) {
   if (!Array.isArray(incoming)) {
@@ -248,15 +393,16 @@ async function prepareConnectionsForWrite(tenantId, incoming, stored = []) {
     }
     const merged = { ...pickConnectionFields(previous), ...fields };
     const changed = ADMIN_WRITABLE_CONNECTION_FIELDS.some((f) => !sameValue(merged[f], previous[f]));
-    if (changed) await assertConnectionWritable(tenantId, merged);
+    if (changed) await assertConnectionWritable(tenantId, merged, { connectionId: previous._id, stored: previous });
     result.push({
       ...merged,
-      ...serverManagedFields(previous),
+      ...storedOnlyFields(previous),
       _id: previous._id,
       createdAt: previous.createdAt,
       updatedAt: changed ? now : previous.updatedAt,
     });
   }
+  assertConnectionIdentity(result, stored);
   return result;
 }
 
@@ -297,8 +443,12 @@ module.exports = {
   CONNECTION_FIELDS,
   ADMIN_WRITABLE_CONNECTION_FIELDS,
   SERVER_MANAGED_CONNECTION_FIELDS,
+  PRESERVED_LEGACY_CONNECTION_FIELDS,
   serverManagedFields,
+  storedOnlyFields,
+  assertConnectionIdentity,
   ConnectionValidationError,
+  ConnectionDisconnectedError,
   DefaultRoleError,
   isAutomatic,
   checkDefaultRole,
